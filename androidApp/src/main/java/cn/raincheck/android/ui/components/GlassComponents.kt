@@ -3,339 +3,222 @@ package cn.raincheck.android.ui.components
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import cn.raincheck.android.ui.theme.RainCheckTheme
+import androidx.compose.ui.unit.sp
+import cn.raincheck.android.ui.theme.LiquidMetrics
+import cn.raincheck.android.ui.theme.LiquidTheme
+import cn.raincheck.android.ui.theme.monospaced
+import cn.raincheck.android.ui.theme.tabular
 
 /**
- * 全屏 Edge-to-Edge 极光渐变背景。
- * 通过多层柔和径向光晕模拟深浅色毛玻璃底纹，绘制开销极低且在所有机型零卡顿。
+ * Single-tone neutral Liquid Glass backdrop canvas (zero radial orbs or multi-color gradients).
  */
 @Composable
-fun AuroraGlassBackground(
+fun LiquidCanvas(
     modifier: Modifier = Modifier,
-    content: @Composable () -> Unit,
+    content: @Composable BoxScope.() -> Unit,
 ) {
-    val glass = RainCheckTheme.glass
-    Box(modifier = modifier.fillMaxSize()) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(glass.bgTop, glass.bgMid, glass.bgBottom),
-                ),
-            )
-            // 左上极光青光晕
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(glass.orbPrimary, Color.Transparent),
-                    center = Offset(size.width * 0.14f, size.height * 0.10f),
-                    radius = size.minDimension * 0.78f,
-                ),
-                center = Offset(size.width * 0.14f, size.height * 0.10f),
-                radius = size.minDimension * 0.78f,
-            )
-            // 右中极光靛光晕
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(glass.orbSecondary, Color.Transparent),
-                    center = Offset(size.width * 0.90f, size.height * 0.36f),
-                    radius = size.minDimension * 0.72f,
-                ),
-                center = Offset(size.width * 0.90f, size.height * 0.36f),
-                radius = size.minDimension * 0.72f,
-            )
-            // 底部偏左极光冰蓝光晕
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(glass.orbTertiary, Color.Transparent),
-                    center = Offset(size.width * 0.28f, size.height * 0.86f),
-                    radius = size.minDimension * 0.74f,
-                ),
-                center = Offset(size.width * 0.28f, size.height * 0.86f),
-                radius = size.minDimension * 0.74f,
-            )
-        }
-        content()
-    }
-}
-
-/**
- * 毛玻璃层次卡片：半透明底面 + 顶部高光渐变描边 + 可选语义微染色。
- */
-@Composable
-fun GlassCard(
-    modifier: Modifier = Modifier,
-    accentColor: Color? = null,
-    elevated: Boolean = false,
-    cornerRadius: Dp = 22.dp,
-    contentPadding: PaddingValues = PaddingValues(16.dp),
-    onClick: (() -> Unit)? = null,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    val glass = RainCheckTheme.glass
-    val shape = RoundedCornerShape(cornerRadius)
-    val baseFill = if (elevated) glass.glassSurfaceElevated else glass.glassSurface
-    val borderBrush = Brush.verticalGradient(
-        colors = listOf(
-            accentColor?.copy(alpha = if (glass.isDark) 0.42f else 0.34f) ?: glass.glassBorderTop,
-            glass.glassBorderBottom,
-        ),
-    )
-
-    val cardModifier = modifier
-        .clip(shape)
-        .background(baseFill)
-        .then(
-            if (accentColor != null) {
-                Modifier.background(
-                    Brush.linearGradient(
-                        colors = listOf(
-                            accentColor.copy(alpha = if (glass.isDark) 0.14f else 0.08f),
-                            Color.Transparent,
-                        ),
-                    ),
-                )
-            } else {
-                Modifier
-            },
-        )
-        .border(width = 1.dp, brush = borderBrush, shape = shape)
-        .then(
-            if (onClick != null) {
-                Modifier.clickable(onClick = onClick)
-            } else {
-                Modifier
-            },
-        )
-
-    Column(
-        modifier = cardModifier.padding(contentPadding),
+    val colors = LiquidTheme.colors
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvasBackground),
         content = content,
     )
 }
 
 /**
- * 状态/参数/筛选胶囊：统一圆角与高光细描边。
+ * Neutral frosted Liquid Glass card matching iOS `.liquidGlassCard()`.
  */
 @Composable
-fun GlassPill(
-    text: String,
-    color: Color,
+fun LiquidGlassCard(
     modifier: Modifier = Modifier,
-    selected: Boolean = false,
-    icon: ImageVector? = null,
-    showDot: Boolean = false,
+    cornerRadius: Dp = LiquidMetrics.cornerRadiusCard,
+    contentPadding: PaddingValues = PaddingValues(LiquidMetrics.cardPadding),
+    borderColor: Color = LiquidTheme.colors.hairline,
     onClick: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
-    val glass = RainCheckTheme.glass
-    val haptic = LocalHapticFeedback.current
-    val fillColor by animateColorAsState(
-        targetValue = when {
-            selected -> color.copy(alpha = if (glass.isDark) 0.32f else 0.20f)
-            else -> color.copy(alpha = if (glass.isDark) 0.14f else 0.10f)
-        },
-        label = "pillFill",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            selected -> color.copy(alpha = if (glass.isDark) 0.78f else 0.62f)
-            else -> color.copy(alpha = if (glass.isDark) 0.28f else 0.22f)
-        },
-        label = "pillBorder",
-    )
-    val shape = RoundedCornerShape(999.dp)
+    val colors = LiquidTheme.colors
+    val shape = RoundedCornerShape(cornerRadius)
+    val shadowColor = Color.Black.copy(alpha = if (colors.isDark) 0.28f else 0.05f)
 
-    Row(
+    Column(
         modifier = modifier
+            .shadow(
+                elevation = if (colors.isDark) 10.dp else 6.dp,
+                shape = shape,
+                ambientColor = shadowColor,
+                spotColor = shadowColor,
+            )
             .clip(shape)
-            .background(fillColor)
-            .border(1.dp, borderColor, shape)
+            .background(colors.glassCardSurface)
+            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = shape)
             .then(
                 if (onClick != null) {
-                    Modifier.clickable {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onClick()
-                    }
+                    Modifier.clickable(onClick = onClick)
                 } else {
                     Modifier
                 },
             )
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        if (showDot) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(color),
-            )
-        }
-        if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = color,
-                modifier = Modifier.size(14.dp),
-            )
-        }
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (glass.isDark) color.copy(alpha = 0.96f) else color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
+            .padding(contentPadding),
+        content = content,
+    )
 }
 
 /**
- * 语义提示横幅（非白名单域名警告、登录码拦截、存储异常或降级配置提醒）。
+ * Elevated solid monochrome card for grouped lists, result cards, and history entries.
  */
 @Composable
-fun GlassBanner(
-    title: String,
-    message: String,
-    accentColor: Color,
-    icon: ImageVector,
+fun LiquidElevatedCard(
     modifier: Modifier = Modifier,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
+    cornerRadius: Dp = LiquidMetrics.cornerRadiusCard,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    borderColor: Color = LiquidTheme.colors.hairline,
+    borderWidth: Dp = 1.dp,
+    onClick: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
-    val glass = RainCheckTheme.glass
-    val shape = RoundedCornerShape(18.dp)
-    Row(
+    val colors = LiquidTheme.colors
+    val shape = RoundedCornerShape(cornerRadius)
+
+    Column(
         modifier = modifier
-            .fillMaxWidth()
             .clip(shape)
-            .background(accentColor.copy(alpha = if (glass.isDark) 0.18f else 0.11f))
-            .border(1.dp, accentColor.copy(alpha = if (glass.isDark) 0.45f else 0.35f), shape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = accentColor,
-            modifier = Modifier
-                .padding(top = 1.dp)
-                .size(20.dp),
-        )
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                color = accentColor,
+            .background(colors.elevatedSurface)
+            .border(width = borderWidth, color = borderColor, shape = shape)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(onClick = onClick)
+                } else {
+                    Modifier
+                },
             )
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodySmall,
-                color = glass.inkPrimary.copy(alpha = 0.88f),
-            )
-            if (actionLabel != null && onAction != null) {
-                Spacer(modifier = Modifier.height(4.dp))
-                GlassPill(
-                    text = actionLabel,
-                    color = accentColor,
-                    selected = true,
-                    onClick = onAction,
-                )
-            }
-        }
-    }
+            .padding(contentPadding),
+        content = content,
+    )
 }
 
 /**
- * 极光渐变主按钮（带触感反馈与加载态）。
+ * Primary capsule CTA using the single restrained cool-blue accent.
  */
 @Composable
-fun AuroraPrimaryButton(
+fun LiquidPrimaryButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     enabled: Boolean = true,
     loading: Boolean = false,
+    fullWidth: Boolean = false,
+    minWidth: Dp = LiquidMetrics.buttonMinWidth,
+    horizontalPadding: Dp = LiquidMetrics.buttonHorizontalPadding,
 ) {
-    val glass = RainCheckTheme.glass
-    val haptic = LocalHapticFeedback.current
-    val shape: Shape = RoundedCornerShape(18.dp)
+    val colors = LiquidTheme.colors
     val effectiveEnabled = enabled && !loading
-    val brush = if (effectiveEnabled) {
-        Brush.horizontalGradient(
-            colors = listOf(glass.accentTeal, glass.accentCyan, glass.accentIndigo),
-        )
-    } else {
-        Brush.horizontalGradient(
-            colors = listOf(
-                glass.inkMuted.copy(alpha = 0.30f),
-                glass.inkMuted.copy(alpha = 0.24f),
-            ),
-        )
-    }
-    val contentColor = if (effectiveEnabled) Color.White else glass.inkMuted
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && effectiveEnabled) 0.98f else 1f,
+        animationSpec = tween(durationMillis = 160),
+        label = "primaryBtnScale",
+    )
+    val alpha by animateFloatAsState(
+        targetValue = when {
+            !effectiveEnabled -> 0.45f
+            pressed -> 0.84f
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "primaryBtnAlpha",
+    )
+    val shadowColor = colors.accent.copy(alpha = if (colors.isDark) 0.28f else 0.16f)
 
     Box(
         modifier = modifier
-            .height(52.dp)
-            .clip(shape)
-            .background(brush)
-            .border(
-                width = 1.dp,
-                color = Color.White.copy(alpha = if (effectiveEnabled) 0.34f else 0.10f),
-                shape = shape,
+            .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier.widthIn(min = minWidth))
+            .defaultMinSize(minHeight = LiquidMetrics.buttonMinHeight)
+            .scale(scale)
+            .alpha(alpha)
+            .shadow(
+                elevation = if (effectiveEnabled) 6.dp else 0.dp,
+                shape = CircleShape,
+                ambientColor = shadowColor,
+                spotColor = shadowColor,
             )
-            .clickable(enabled = effectiveEnabled) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onClick()
-            }
-            .padding(horizontal = 20.dp),
+            .clip(CircleShape)
+            .background(colors.accent)
+            .border(
+                width = LiquidMetrics.hairlineWidth,
+                color = Color.White.copy(alpha = 0.18f),
+                shape = CircleShape,
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = effectiveEnabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(
+                horizontal = horizontalPadding,
+                vertical = LiquidMetrics.buttonVerticalPadding,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -344,23 +227,130 @@ fun AuroraPrimaryButton(
         ) {
             if (loading) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.2.dp,
-                    color = Color.White,
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = colors.onAccent,
                 )
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+            } else if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.onAccent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(7.dp))
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge.tabular(),
+                color = colors.onAccent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Secondary monochrome frosted glass capsule button.
+ * Pass `darkChrome = true` on full-screen camera overlays.
+ */
+@Composable
+fun LiquidSecondaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    fullWidth: Boolean = false,
+    minWidth: Dp = LiquidMetrics.buttonMinWidth,
+    horizontalPadding: Dp = LiquidMetrics.buttonHorizontalPadding,
+    darkChrome: Boolean = false,
+) {
+    val colors = LiquidTheme.colors
+    val effectiveEnabled = enabled && !loading
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && effectiveEnabled) 0.98f else 1f,
+        animationSpec = tween(durationMillis = 160),
+        label = "secondaryBtnScale",
+    )
+    val alpha by animateFloatAsState(
+        targetValue = when {
+            !effectiveEnabled -> 0.45f
+            pressed -> 0.76f
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "secondaryBtnAlpha",
+    )
+
+    val fillColor = if (darkChrome) colors.darkChromeGlassCapsule else colors.glassCardSurface
+    val borderColor = if (darkChrome) colors.darkChromeBorder else colors.hairline
+    val contentColor = if (darkChrome) Color.White else colors.primaryText
+    val shadowColor = Color.Black.copy(
+        alpha = when {
+            darkChrome -> 0.32f
+            colors.isDark -> 0.24f
+            else -> 0.05f
+        },
+    )
+
+    Box(
+        modifier = modifier
+            .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier.widthIn(min = minWidth))
+            .defaultMinSize(minHeight = LiquidMetrics.buttonMinHeight)
+            .scale(scale)
+            .alpha(alpha)
+            .shadow(
+                elevation = if (effectiveEnabled) 4.dp else 0.dp,
+                shape = CircleShape,
+                ambientColor = shadowColor,
+                spotColor = shadowColor,
+            )
+            .clip(CircleShape)
+            .background(fillColor)
+            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = CircleShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = effectiveEnabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(
+                horizontal = horizontalPadding,
+                vertical = LiquidMetrics.buttonVerticalPadding,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = contentColor,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
             } else if (icon != null) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
                     tint = contentColor,
-                    modifier = Modifier.size(19.dp),
+                    modifier = Modifier.size(18.dp),
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(7.dp))
             }
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium).tabular(),
                 color = contentColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -370,64 +360,94 @@ fun AuroraPrimaryButton(
 }
 
 /**
- * 毛玻璃次级操作按钮。
+ * Compact action or tag capsule used for inline actions (全选, 粘贴, 复制诊断, 导出 JSON, 删除, 取消).
  */
 @Composable
-fun GlassTonalButton(
+fun LiquidCapsulePill(
     text: String,
-    onClick: () -> Unit,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
-    accentColor: Color = RainCheckTheme.glass.accentTeal,
+    foregroundColor: Color = LiquidTheme.colors.primaryText,
+    fillColor: Color = LiquidTheme.colors.subtleSurface,
+    borderColor: Color = LiquidTheme.colors.hairline,
+    borderWidth: Dp = LiquidMetrics.hairlineWidth,
+    minWidth: Dp = Dp.Unspecified,
+    minHeight: Dp = 32.dp,
+    horizontalPadding: Dp = 12.dp,
+    verticalPadding: Dp = 6.dp,
     enabled: Boolean = true,
+    tabular: Boolean = true,
+    onClick: (() -> Unit)? = null,
 ) {
-    val glass = RainCheckTheme.glass
-    val haptic = LocalHapticFeedback.current
-    val shape = RoundedCornerShape(16.dp)
-    val tint = if (enabled) accentColor else glass.inkMuted
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val clickableEnabled = onClick != null && enabled
 
-    Surface(
-        modifier = modifier.height(44.dp),
-        shape = shape,
-        color = if (enabled) {
-            accentColor.copy(alpha = if (glass.isDark) 0.16f else 0.11f)
-        } else {
-            glass.glassSurfaceSubtle
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && clickableEnabled) 0.97f else 1f,
+        animationSpec = tween(durationMillis = 140),
+        label = "capsuleScale",
+    )
+    val alpha by animateFloatAsState(
+        targetValue = when {
+            onClick != null && !enabled -> 0.45f
+            pressed && clickableEnabled -> 0.78f
+            else -> 1f
         },
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (enabled) {
-                accentColor.copy(alpha = if (glass.isDark) 0.38f else 0.28f)
-            } else {
-                glass.glassBorderBottom
-            },
-        ),
-        onClick = {
-            if (enabled) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onClick()
-            }
-        },
-        enabled = enabled,
+        animationSpec = tween(durationMillis = 140),
+        label = "capsuleAlpha",
+    )
+
+    val textStyle = MaterialTheme.typography.labelMedium.copy(
+        fontWeight = FontWeight.SemiBold,
+    ).let { if (tabular) it.tabular() else it }
+
+    Box(
+        modifier = modifier
+            .then(
+                if (minWidth != Dp.Unspecified) {
+                    Modifier.defaultMinSize(minWidth = minWidth, minHeight = minHeight)
+                } else {
+                    Modifier.defaultMinSize(minHeight = minHeight)
+                },
+            )
+            .scale(scale)
+            .alpha(alpha)
+            .clip(CircleShape)
+            .background(fillColor)
+            .border(width = borderWidth, color = borderColor, shape = CircleShape)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        enabled = enabled,
+                        role = Role.Button,
+                        onClick = onClick,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+        contentAlignment = Alignment.Center,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             if (icon != null) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = tint,
-                    modifier = Modifier.size(18.dp),
+                    tint = foregroundColor,
+                    modifier = Modifier.size(14.dp),
                 )
-                Spacer(modifier = Modifier.width(6.dp))
             }
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelLarge,
-                color = tint,
+                style = textStyle,
+                color = foregroundColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -435,149 +455,239 @@ fun GlassTonalButton(
     }
 }
 
+/**
+ * Neutral or single-accent status chip matching iOS `LiquidStatusChip`.
+ */
 @Composable
-fun SectionHeader(
-    title: String,
-    subtitle: String? = null,
+fun LiquidStatusChip(
+    text: String,
     modifier: Modifier = Modifier,
-    trailing: @Composable (() -> Unit)? = null,
+    icon: ImageVector? = null,
+    emphasized: Boolean = false,
 ) {
-    val glass = RainCheckTheme.glass
+    val colors = LiquidTheme.colors
+    val fgColor = if (emphasized) colors.accent else colors.secondaryText
+    val fillColor = if (emphasized) colors.accentFill else colors.subtleSurface
+    val borderColor = if (emphasized) colors.accentBorder else colors.hairline
+
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .clip(CircleShape)
+            .background(fillColor)
+            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = CircleShape)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = glass.inkPrimary,
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fgColor,
+                modifier = Modifier.size(13.dp),
             )
-            if (!subtitle.isNullOrBlank()) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = glass.inkSecondary,
-                )
-            }
         }
-        if (trailing != null) {
-            Spacer(modifier = Modifier.width(8.dp))
-            trailing()
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium.tabular(),
+            color = fgColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Quiet typographic section header with optional tabular trailing caption.
+ */
+@Composable
+fun LiquidSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    trailing: String? = null,
+) {
+    val colors = LiquidTheme.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.sp),
+            color = colors.secondaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(
+            modifier = Modifier
+                .weight(1f)
+                .widthIn(min = 8.dp),
+        )
+        if (!trailing.isNullOrEmpty()) {
+            Text(
+                text = trailing,
+                style = MaterialTheme.typography.labelMedium.tabular(),
+                color = colors.tertiaryText,
+                maxLines = 1,
+            )
         }
     }
 }
 
-data class NavDestination(
-    val key: String,
-    val label: String,
-    val icon: ImageVector,
-    val badgeCount: Int = 0,
-    val pulsing: Boolean = false,
-)
+/**
+ * Visual tone for [LiquidSelectionPill] and [LiquidSegmentedControl].
+ */
+enum class LiquidSelectionPillTone {
+    Standard,
+    DarkOverlay,
+}
 
 /**
- * 悬浮胶囊毛玻璃底部导航栏（单 Activity + Compose 状态驱动）。
+ * Crisp non-obscuring selection pill rendered strictly beneath foreground text and digits.
  */
 @Composable
-fun FloatingGlassNavBar(
-    destinations: List<NavDestination>,
-    selectedKey: String,
-    onSelect: (String) -> Unit,
+fun LiquidSelectionPill(
     modifier: Modifier = Modifier,
+    tone: LiquidSelectionPillTone = LiquidSelectionPillTone.Standard,
 ) {
-    val glass = RainCheckTheme.glass
-    val haptic = LocalHapticFeedback.current
-    val outerShape = RoundedCornerShape(30.dp)
+    val colors = LiquidTheme.colors
+    val fillColor = when (tone) {
+        LiquidSelectionPillTone.Standard -> colors.selectedPillSurface
+        LiquidSelectionPillTone.DarkOverlay -> colors.darkChromeSelectedPill
+    }
+    val borderColor = when (tone) {
+        LiquidSelectionPillTone.Standard -> colors.selectedPillBorder
+        LiquidSelectionPillTone.DarkOverlay -> Color.White.copy(alpha = 0.32f)
+    }
+    val shadowColor = when (tone) {
+        LiquidSelectionPillTone.Standard -> Color.Black.copy(alpha = if (colors.isDark) 0.34f else 0.08f)
+        LiquidSelectionPillTone.DarkOverlay -> Color.Black.copy(alpha = 0.32f)
+    }
+    val elevation = if (tone == LiquidSelectionPillTone.DarkOverlay) 6.dp else 4.dp
 
     Box(
         modifier = modifier
+            .shadow(
+                elevation = elevation,
+                shape = CircleShape,
+                ambientColor = shadowColor,
+                spotColor = shadowColor,
+            )
+            .clip(CircleShape)
+            .background(fillColor)
+            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = CircleShape),
+    )
+}
+
+/**
+ * Minimalist segmented control with a crisp spring-animated [LiquidSelectionPill] strictly
+ * beneath foreground labels. Pass `selected = null` to show no active pill (e.g. non-preset zoom).
+ */
+@Composable
+fun <T> LiquidSegmentedControl(
+    options: List<T>,
+    selected: T?,
+    labelOf: (T) -> String,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    tone: LiquidSelectionPillTone = LiquidSelectionPillTone.Standard,
+) {
+    if (options.isEmpty()) return
+
+    val colors = LiquidTheme.colors
+    val haptic = LocalHapticFeedback.current
+    val trackFill = when (tone) {
+        LiquidSelectionPillTone.Standard -> colors.subtleSurface
+        LiquidSelectionPillTone.DarkOverlay -> colors.darkChromeTrack
+    }
+    val trackBorder = when (tone) {
+        LiquidSelectionPillTone.Standard -> colors.hairline
+        LiquidSelectionPillTone.DarkOverlay -> Color.White.copy(alpha = 0.18f)
+    }
+    val itemSpacing = 4.dp
+    val selectedIndex = if (selected != null) options.indexOf(selected) else -1
+
+    BoxWithConstraints(
+        modifier = modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
+            .defaultMinSize(minHeight = LiquidMetrics.dockControlMinHeight)
+            .clip(CircleShape)
+            .background(trackFill)
+            .border(width = LiquidMetrics.hairlineWidth, color = trackBorder, shape = CircleShape)
+            .padding(4.dp),
     ) {
+        val totalGap = itemSpacing * (options.size - 1)
+        val segmentWidth = ((maxWidth - totalGap) / options.size).coerceAtLeast(1.dp)
+
+        if (selectedIndex >= 0) {
+            val pillOffsetX by animateDpAsState(
+                targetValue = (segmentWidth + itemSpacing) * selectedIndex,
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+                label = "segmentedPillOffset",
+            )
+            LiquidSelectionPill(
+                tone = tone,
+                modifier = Modifier
+                    .offset(x = pillOffsetX)
+                    .width(segmentWidth)
+                    .height(LiquidMetrics.dockItemMinHeight),
+            )
+        }
+
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .shadow(
-                    elevation = if (glass.isDark) 18.dp else 14.dp,
-                    shape = outerShape,
-                    ambientColor = glass.accentTeal.copy(alpha = 0.20f),
-                    spotColor = glass.accentIndigo.copy(alpha = 0.22f),
-                )
-                .clip(outerShape)
-                .background(glass.navBarSurface)
-                .border(
-                    width = 1.dp,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(glass.navBarBorder, glass.glassBorderBottom),
-                    ),
-                    shape = outerShape,
-                )
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(itemSpacing),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            destinations.forEach { dest ->
-                val selected = dest.key == selectedKey
-                val pillBg by animateColorAsState(
-                    targetValue = if (selected) glass.navActivePill else Color.Transparent,
-                    label = "navPillBg",
+            options.forEach { option ->
+                val isSelected = selected != null && option == selected
+                val fgColor by animateColorAsState(
+                    targetValue = when (tone) {
+                        LiquidSelectionPillTone.Standard ->
+                            if (isSelected) colors.primaryText else colors.secondaryText
+                        LiquidSelectionPillTone.DarkOverlay ->
+                            if (isSelected) colors.darkChromeSelectedForeground else Color.White.copy(alpha = 0.92f)
+                    },
+                    label = "segmentFg",
                 )
-                val tint by animateColorAsState(
-                    targetValue = if (selected) glass.accentTeal else glass.inkSecondary,
-                    label = "navTint",
-                )
-                val horizPad by animateDpAsState(
-                    targetValue = if (selected) 16.dp else 10.dp,
-                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                    label = "navPad",
-                )
+                val fontWeight = when {
+                    tone == LiquidSelectionPillTone.DarkOverlay && isSelected -> FontWeight.Bold
+                    isSelected -> FontWeight.SemiBold
+                    tone == LiquidSelectionPillTone.DarkOverlay -> FontWeight.SemiBold
+                    else -> FontWeight.Medium
+                }
 
-                Row(
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(pillBg)
+                        .height(LiquidMetrics.dockItemMinHeight)
+                        .clip(CircleShape)
+                        .semantics { this.selected = isSelected }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
+                            role = Role.Tab,
                         ) {
-                            if (!selected) {
+                            if (!isSelected) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSelect(dest.key)
+                                onSelect(option)
                             }
                         }
-                        .padding(horizontal = horizPad, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box {
-                        Icon(
-                            imageVector = dest.icon,
-                            contentDescription = dest.label,
-                            tint = tint,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        if (dest.badgeCount > 0 || dest.pulsing) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (dest.pulsing) glass.accentCyan else glass.statusSuccess),
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = dest.label,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        ),
-                        color = tint,
+                        text = labelOf(option),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            fontWeight = fontWeight,
+                        ).tabular(),
+                        color = fgColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -585,4 +695,353 @@ fun FloatingGlassNavBar(
             }
         }
     }
+}
+
+/**
+ * Minimalist centered empty state with monochrome circular symbol and quiet copy.
+ */
+@Composable
+fun LiquidEmptyState(
+    icon: ImageVector,
+    title: String,
+    message: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LiquidTheme.colors
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(
+                vertical = 36.dp,
+                horizontal = LiquidMetrics.pageHorizontalPadding,
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(68.dp)
+                .clip(CircleShape)
+                .background(colors.subtleSurface)
+                .border(width = LiquidMetrics.hairlineWidth, color = colors.hairline, shape = CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = colors.secondaryText,
+                modifier = Modifier.size(28.dp),
+            )
+        }
+        Text(
+            text = title,
+            style = MaterialTheme.typography.headlineSmall,
+            color = colors.primaryText,
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.secondaryText,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.widthIn(max = 300.dp),
+        )
+    }
+}
+
+/**
+ * Floating neutral Liquid Glass toast pill for brief top-overlay status feedback.
+ */
+@Composable
+fun LiquidToastPill(
+    message: String,
+    modifier: Modifier = Modifier,
+    darkChrome: Boolean = false,
+) {
+    val colors = LiquidTheme.colors
+    val fillColor = if (darkChrome) colors.darkChromeGlassCapsule else colors.glassCapsuleSurface
+    val borderColor = if (darkChrome) colors.darkChromeBorder else colors.hairline
+    val textColor = if (darkChrome) Color.White else colors.primaryText
+    val shadowColor = Color.Black.copy(
+        alpha = when {
+            darkChrome -> 0.32f
+            colors.isDark -> 0.28f
+            else -> 0.06f
+        },
+    )
+
+    Box(
+        modifier = modifier
+            .defaultMinSize(minHeight = 40.dp)
+            .shadow(
+                elevation = 8.dp,
+                shape = CircleShape,
+                ambientColor = shadowColor,
+                spotColor = shadowColor,
+            )
+            .clip(CircleShape)
+            .background(fillColor)
+            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = CircleShape)
+            .padding(horizontal = 20.dp, vertical = 11.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = textColor,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Monochrome info/warning notice block matching iOS subtleSurface + hairline rounded-14 containers.
+ */
+@Composable
+fun LiquidNoticeBox(
+    message: String,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    tint: Color = LiquidTheme.colors.primaryText,
+    textColor: Color = LiquidTheme.colors.secondaryText,
+    fillColor: Color = LiquidTheme.colors.subtleSurface,
+    borderColor: Color = LiquidTheme.colors.hairline,
+) {
+    val shape = RoundedCornerShape(LiquidMetrics.cornerRadiusControl)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(fillColor)
+            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(16.dp),
+            )
+        }
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = textColor,
+        )
+    }
+}
+
+@Immutable
+data class LiquidTabItem(
+    val key: String,
+    val label: String,
+    val icon: ImageVector,
+)
+
+/**
+ * Floating monochrome Liquid Glass bottom tab bar with a sliding selection pill and single accent.
+ */
+@Composable
+fun FloatingLiquidTabBar(
+    items: List<LiquidTabItem>,
+    selectedKey: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (items.isEmpty()) return
+
+    val colors = LiquidTheme.colors
+    val haptic = LocalHapticFeedback.current
+    val selectedIndex = items.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0)
+    val shadowColor = Color.Black.copy(alpha = if (colors.isDark) 0.34f else 0.08f)
+    val itemSpacing = 4.dp
+    val tabHeight = 50.dp
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = LiquidMetrics.pageHorizontalPadding, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .shadow(
+                    elevation = if (colors.isDark) 14.dp else 10.dp,
+                    shape = CircleShape,
+                    ambientColor = shadowColor,
+                    spotColor = shadowColor,
+                )
+                .clip(CircleShape)
+                .background(colors.glassCapsuleSurface)
+                .border(width = LiquidMetrics.hairlineWidth, color = colors.hairline, shape = CircleShape)
+                .padding(5.dp),
+        ) {
+            val totalGap = itemSpacing * (items.size - 1)
+            val tabWidth = ((maxWidth - totalGap) / items.size).coerceAtLeast(1.dp)
+            val pillOffsetX by animateDpAsState(
+                targetValue = (tabWidth + itemSpacing) * selectedIndex,
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+                label = "tabPillOffset",
+            )
+
+            LiquidSelectionPill(
+                tone = LiquidSelectionPillTone.Standard,
+                modifier = Modifier
+                    .offset(x = pillOffsetX)
+                    .width(tabWidth)
+                    .height(tabHeight),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(itemSpacing),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items.forEach { item ->
+                    val isSelected = item.key == selectedKey
+                    val tint by animateColorAsState(
+                        targetValue = if (isSelected) colors.accent else colors.secondaryText,
+                        label = "tabTint",
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(tabHeight)
+                            .clip(CircleShape)
+                            .semantics { this.selected = isSelected }
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Tab,
+                            ) {
+                                if (!isSelected) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelect(item.key)
+                                }
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = item.icon,
+                            contentDescription = item.label,
+                            tint = tint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = item.label,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = tint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Monospaced diagnostic metadata chip (`HTTP 200`, `code 0`, `120 ms`, strategy id).
+ */
+@Composable
+fun DiagnosticCodeChip(
+    text: String,
+    modifier: Modifier = Modifier,
+    warning: Boolean = false,
+    useElevatedNeutralSurface: Boolean = false,
+) {
+    val colors = LiquidTheme.colors
+    val fgColor = if (warning) colors.warning else colors.secondaryText
+    val bgColor = when {
+        warning -> colors.warningFill
+        useElevatedNeutralSurface -> colors.elevatedSurface
+        else -> colors.subtleSurface
+    }
+    val borderColor = if (warning) colors.warningBorder else colors.hairline
+
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall.monospaced(),
+        color = fgColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+            .clip(CircleShape)
+            .background(bgColor)
+            .border(width = 0.6.dp, color = borderColor, shape = CircleShape)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    )
+}
+
+/**
+ * Exact Kotlin port of iOS `LiquidPalette.editionDisplayName(forHost:)`.
+ */
+fun editionDisplayName(host: String): String {
+    val normalized = normalizeHost(host)
+    if (normalized.isEmpty()) return "雨课堂"
+
+    val hostWithoutPort = stripPort(normalized)
+    return when (hostWithoutPort) {
+        "www.yuketang.cn", "yuketang.cn" -> "雨课堂"
+        "pro.yuketang.cn" -> "雨课堂 Pro"
+        "changjiang.yuketang.cn" -> "长江雨课堂"
+        "huanghe.yuketang.cn" -> "黄河雨课堂"
+        "www.xuetangx.com", "xuetangx.com" -> "学堂在线"
+        "127.0.0.1", "localhost", "::1" -> "本地演练"
+        else -> when {
+            hostWithoutPort.endsWith(".yuketang.cn") -> "雨课堂校内版"
+            hostWithoutPort.endsWith(".xuetangx.com") -> "学堂在线"
+            else -> "自定义站点"
+        }
+    }
+}
+
+private fun normalizeHost(raw: String): String {
+    var value = raw.trim().lowercase()
+    val schemeIdx = value.indexOf("://")
+    if (schemeIdx >= 0) {
+        value = value.substring(schemeIdx + 3)
+    }
+    val slashIdx = value.indexOf('/')
+    if (slashIdx >= 0) {
+        value = value.substring(0, slashIdx)
+    }
+    val queryIdx = value.indexOf('?')
+    if (queryIdx >= 0) {
+        value = value.substring(0, queryIdx)
+    }
+    return value.trim()
+}
+
+private fun stripPort(host: String): String {
+    if (host.startsWith("[")) {
+        val closing = host.indexOf(']')
+        return if (closing > 0) host.substring(1, closing) else host
+    }
+    val lastColon = host.lastIndexOf(':')
+    if (lastColon > 0 && host.indexOf(':') == lastColon) {
+        return host.substring(0, lastColon)
+    }
+    return host
 }

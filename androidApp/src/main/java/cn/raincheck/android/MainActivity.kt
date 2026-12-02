@@ -4,27 +4,34 @@ import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Science
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -32,25 +39,22 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import cn.raincheck.android.data.ReportExporter
-import cn.raincheck.android.ui.components.AuroraGlassBackground
-import cn.raincheck.android.ui.components.FloatingGlassNavBar
-import cn.raincheck.android.ui.components.NavDestination
+import cn.raincheck.android.ui.components.FloatingLiquidTabBar
+import cn.raincheck.android.ui.components.LiquidCanvas
+import cn.raincheck.android.ui.components.LiquidTabItem
+import cn.raincheck.android.ui.components.LiquidToastPill
 import cn.raincheck.android.ui.screens.AccountsScreen
-import cn.raincheck.android.ui.screens.AddAccountSheet
-import cn.raincheck.android.ui.screens.QrLoginSheet
 import cn.raincheck.android.ui.screens.QrScannerScreen
 import cn.raincheck.android.ui.screens.ResultsScreen
 import cn.raincheck.android.ui.screens.SignScreen
+import cn.raincheck.android.ui.theme.LiquidMetrics
 import cn.raincheck.android.ui.theme.RainCheckTheme
 import cn.raincheck.android.viewmodel.NavTab
+import cn.raincheck.android.viewmodel.RainCheckUiState
 import cn.raincheck.android.viewmodel.RainCheckViewModel
-import kotlinx.coroutines.launch
 
 /**
- * 单 Activity + 100% Jetpack Compose Material 3 入口。
- *
- * 彻底抛弃旧版 Fragment `hide/show` 架构，采用 Edge-to-Edge 全屏极光毛玻璃布局 +
- * `RainCheckViewModel` 单向数据流，从根源消除切页不刷新与后台 `FragmentTransaction.commit()` 闪退。
+ * 单 Activity + 100% Jetpack Compose Liquid Glass 入口（与 iOS `RootTabView.swift` 100% 对齐）。
  */
 class MainActivity : ComponentActivity() {
 
@@ -59,22 +63,26 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val darkTheme = isSystemInDarkTheme()
-            DisposableEffect(darkTheme) {
+            val vm: RainCheckViewModel = viewModel(factory = RainCheckViewModel.Factory)
+            val state by vm.uiState.collectAsStateWithLifecycle()
+
+            // 亮色页面(#FFF5F5F7)使用深色状态栏/导航栏图标；暗色页面(#FF0A0A0C)及全屏暗色扫码页强制使用浅色图标
+            val useLightSystemBarIcons = darkTheme || state.showScanner
+            DisposableEffect(useLightSystemBarIcons) {
+                val barStyle = if (useLightSystemBarIcons) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
                 enableEdgeToEdge(
-                    statusBarStyle = SystemBarStyle.auto(
-                        Color.TRANSPARENT,
-                        Color.TRANSPARENT,
-                    ) { darkTheme },
-                    navigationBarStyle = SystemBarStyle.auto(
-                        Color.TRANSPARENT,
-                        Color.TRANSPARENT,
-                    ) { darkTheme },
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle,
                 )
                 onDispose {}
             }
 
             RainCheckTheme(darkTheme = darkTheme) {
-                RainCheckRoot()
+                RainCheckRoot(state = state, vm = vm)
             }
         }
     }
@@ -82,128 +90,131 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun RainCheckRoot(
-    viewModel: RainCheckViewModel = viewModel(),
+    state: RainCheckUiState,
+    vm: RainCheckViewModel,
 ) {
     val context = LocalContext.current
-    val app = remember { RainCheckApp.get() }
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
 
-    // 统一消费一次性通知消息
-    LaunchedEffect(uiState.notice?.id) {
-        val notice = uiState.notice ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(notice.message)
-        viewModel.consumeNotice(notice.id)
+    // 系统返回键优先退出全屏持续扫码覆盖层
+    BackHandler(enabled = state.showScanner) {
+        vm.closeScanner(openManualPaste = false)
     }
 
-    // 触发 FileProvider 系统分享面板
-    LaunchedEffect(uiState.pendingShareFile) {
-        val file = uiState.pendingShareFile ?: return@LaunchedEffect
-        viewModel.consumePendingShare()
+    // 触发 FileProvider 系统分享面板（支持当前批次 / 单条历史 / 全部历史脱敏 JSON）
+    LaunchedEffect(state.pendingShareFile) {
+        val file = state.pendingShareFile ?: return@LaunchedEffect
+        vm.consumePendingShareFile()
         runCatching {
             context.startActivity(ReportExporter.createShareIntent(context, file))
         }.onFailure { err ->
-            snackbarHostState.showSnackbar("无法拉起系统分享：${err.message ?: err.javaClass.simpleName}")
+            vm.showToast(
+                message = "无法拉起系统分享：${err.message ?: err.javaClass.simpleName}",
+                isError = true,
+            )
         }
     }
 
-    AuroraGlassBackground {
+    val tabItems = remember {
+        listOf(
+            LiquidTabItem(
+                key = NavTab.SIGN.key,
+                label = "签到",
+                icon = Icons.Rounded.QrCodeScanner,
+            ),
+            LiquidTabItem(
+                key = NavTab.ACCOUNTS.key,
+                label = "账号",
+                icon = Icons.Rounded.Group,
+            ),
+            LiquidTabItem(
+                key = NavTab.RESULTS.key,
+                label = "记录",
+                icon = Icons.Rounded.History,
+            ),
+        )
+    }
+
+    // 缓存最后一次非空提示文案，确保滑出退场动画期间文字不突然闪烁为空
+    val activeToast = state.toastMessage?.takeIf { it.isNotBlank() }
+    var lastDisplayedToast by remember { mutableStateOf("") }
+    if (activeToast != null) {
+        lastDisplayedToast = activeToast
+    }
+
+    LiquidCanvas {
         Box(modifier = Modifier.fillMaxSize()) {
             Crossfade(
-                targetState = uiState.selectedTab,
-                animationSpec = tween(durationMillis = 220),
-                label = "tabCrossfade",
+                targetState = state.selectedTab,
+                animationSpec = tween(durationMillis = 200),
+                label = "rootTabCrossfade",
             ) { tab ->
                 when (tab) {
                     NavTab.SIGN -> SignScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
+                        state = state,
+                        vm = vm,
+                        modifier = Modifier.fillMaxSize(),
                     )
                     NavTab.ACCOUNTS -> AccountsScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
+                        state = state,
+                        vm = vm,
+                        modifier = Modifier.fillMaxSize(),
                     )
                     NavTab.RESULTS -> ResultsScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
-                        onCopiedNotice = {
-                            scope.launch { snackbarHostState.showSnackbar("已复制脱敏报文到剪贴板") }
-                        },
+                        state = state,
+                        vm = vm,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
 
-            // 悬浮胶囊底部导航栏（签到台 / 账号舱 / 报文实验室）
-            val destinations = remember(uiState.report?.results?.size, uiState.isSigning, uiState.isRetrying) {
-                listOf(
-                    NavDestination(
-                        key = NavTab.SIGN.key,
-                        label = "签到台",
-                        icon = Icons.Rounded.QrCodeScanner,
-                        pulsing = uiState.isSigning,
-                    ),
-                    NavDestination(
-                        key = NavTab.ACCOUNTS.key,
-                        label = "账号舱",
-                        icon = Icons.Rounded.Groups,
-                    ),
-                    NavDestination(
-                        key = NavTab.RESULTS.key,
-                        label = "报文实验室",
-                        icon = Icons.Rounded.Science,
-                        badgeCount = uiState.report?.results?.size ?: 0,
-                        pulsing = uiState.isRetrying,
-                    ),
+            if (!state.showScanner) {
+                FloatingLiquidTabBar(
+                    items = tabItems,
+                    selectedKey = state.selectedTab.key,
+                    onSelect = { key ->
+                        val next = NavTab.entries.firstOrNull { it.key == key } ?: NavTab.SIGN
+                        vm.selectTab(next)
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
 
-            FloatingGlassNavBar(
-                destinations = destinations,
-                selectedKey = uiState.selectedTab.key,
-                onSelect = { key ->
-                    val next = NavTab.entries.firstOrNull { it.key == key } ?: NavTab.SIGN
-                    viewModel.selectTab(next)
-                },
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
-
-            SnackbarHost(
-                hostState = snackbarHostState,
+            // 顶部悬浮毛玻璃 Toast（非阻塞，与 iOS RootTabView.swift 对齐）
+            AnimatedVisibility(
+                visible = activeToast != null && !state.showScanner,
+                enter = slideInVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.86f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                    initialOffsetY = { -it },
+                ) + fadeIn(animationSpec = tween(180)),
+                exit = slideOutVertically(
+                    animationSpec = tween(180),
+                    targetOffsetY = { -it },
+                ) + fadeOut(animationSpec = tween(160)),
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 84.dp, start = 16.dp, end = 16.dp),
-            )
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(
+                        top = 12.dp,
+                        start = LiquidMetrics.pageHorizontalPadding,
+                        end = LiquidMetrics.pageHorizontalPadding,
+                    ),
+            ) {
+                if (lastDisplayedToast.isNotEmpty()) {
+                    LiquidToastPill(message = lastDisplayedToast)
+                }
+            }
 
-            // CameraX 全屏扫码覆盖层
-            if (uiState.showScanner) {
+            // CameraX 全屏持续扫码覆盖层（覆盖底部导航与常规页面，与 iOS fullScreenCover 层次一致）
+            if (state.showScanner) {
                 QrScannerScreen(
-                    onScanned = viewModel::onQrScanned,
-                    onClose = viewModel::closeScanner,
+                    state = state,
+                    vm = vm,
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
         }
-    }
-
-    // 手动添加账号 BottomSheet
-    if (uiState.showAddAccountSheet) {
-        AddAccountSheet(
-            editions = viewModel.editions,
-            defaultEdition = viewModel.defaultEdition,
-            onDismiss = viewModel::closeAddAccountSheet,
-            onSave = viewModel::addManualAccount,
-        )
-    }
-
-    // 微信扫码登录 BottomSheet
-    if (uiState.showQrLoginSheet) {
-        QrLoginSheet(
-            editions = viewModel.editions,
-            defaultEdition = viewModel.defaultEdition,
-            loginService = app.loginService,
-            onAuthorized = viewModel::onQrLoginAuthorized,
-            onDismiss = viewModel::closeQrLoginSheet,
-        )
     }
 }

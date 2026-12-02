@@ -10,6 +10,8 @@ struct LessonContext: Hashable, Sendable {
 
 /// 多账号多策略签到编排引擎（优先执行 IPA 1.3.6 官方两步扫码签到，保留完整兜底策略与安全护栏）。
 final class CheckInOrchestrator: Sendable {
+    static let qrVerifyStrategyId = "QR_VERIFY_CHECKIN"
+    static let qrVerifyWebStrategyId = "QR_VERIFY_CHECKIN_WEB"
     static let appScanStrategyId = "APP_SCAN_CHECKIN"
     static let appScanWebStrategyId = "APP_SCAN_CHECKIN_WEB"
 
@@ -97,9 +99,10 @@ final class CheckInOrchestrator: Sendable {
             )
         }
 
+        let willRunQrVerify = shouldRunQrVerify(for: ticket)
         let willRunAppScan = shouldRunAppScan(for: ticket)
         let allCandidates = applicableStrategies(for: ticket)
-        if !willRunAppScan && allCandidates.isEmpty {
+        if !willRunQrVerify && !willRunAppScan && allCandidates.isEmpty {
             return SignResult(
                 accountId: currentAccount.id,
                 accountLabel: currentAccount.label,
@@ -113,8 +116,24 @@ final class CheckInOrchestrator: Sendable {
             )
         }
 
-        // 严格演练模式：绝对不发起任何网络请求（包含跳过 appScan 与 activeLesson 探测）
+        // 严格演练模式：绝对不发起任何网络请求（包含跳过 qrVerify、appScan 与 activeLesson 探测）
         if dryRun {
+            if willRunQrVerify, let qrVerifyEndpoint = profile.endpoint("qrVerify") {
+                let base = "\(currentAccount.scheme)://\(currentAccount.host)"
+                let verifyUrl = TemplateRenderer.buildURL(base: base, path: qrVerifyEndpoint.path, query: [:])
+                traces.append(
+                    AttemptTrace(
+                        strategyId: Self.qrVerifyStrategyId,
+                        method: qrVerifyEndpoint.method.uppercased(),
+                        url: verifyUrl,
+                        httpStatus: nil,
+                        businessCode: nil,
+                        message: "演练模式，未发送",
+                        elapsedMs: 0
+                    )
+                )
+            }
+
             if willRunAppScan, let appScanEndpoint = profile.endpoint("appScan") {
                 let base = "\(currentAccount.scheme)://\(currentAccount.host)"
                 let scanUrl = TemplateRenderer.buildURL(base: base, path: appScanEndpoint.path, query: [:])
@@ -166,8 +185,33 @@ final class CheckInOrchestrator: Sendable {
         var bestFailure: FailureCandidate?
         var context: LessonContext?
 
-        // Priority #1: 官方雨课堂 1.3.6 两步扫码流程（POST /api/v3/app/scan -> POST /api/v3/lesson/checkin source=21）
-        // 在任何 discoverActiveLesson 之前立即执行，为 5~8 秒动态码节省全部前置 RTT
+        // Priority #1 (动态二维码 URL): 实网抓包实证两步动态码核验流程
+        // POST /api/v3/mini-program/qr-code/verify -> POST /api/v3/lesson/checkin (source=1, lessonId, ticket)
+        // 直接换取服务端签发的短效 ticket，避免 8 秒动态码在 x-client: app 鉴权失败与无票据 50070 上浪费 RTT
+        if willRunQrVerify {
+            let qrVerifyOutcome = await executeQrVerifyFlow(
+                ticket: ticket,
+                startedMs: startedMs,
+                account: &currentAccount,
+                credentialsRefreshed: &credentialsRefreshed,
+                existingTraces: traces
+            )
+            switch qrVerifyOutcome {
+            case .terminal(let result):
+                return result
+            case .fallback(let discoveredContext, let failure, let verifyTraces):
+                traces.append(contentsOf: verifyTraces)
+                if let discoveredContext {
+                    context = discoveredContext
+                }
+                if let failure {
+                    updateBestFailure(&bestFailure, with: failure)
+                }
+            }
+        }
+
+        // Priority #2 (或非动态二维码 URL 的 Priority #1): 官方雨课堂 1.3.6 两步扫码流程
+        // POST /api/v3/app/scan -> POST /api/v3/lesson/checkin (source=21, joinIfNotIn=true)
         if willRunAppScan {
             let appScanOutcome = await executeAppScanFlow(
                 ticket: ticket,
@@ -767,7 +811,7 @@ final class CheckInOrchestrator: Sendable {
 
         if !rawMsg.isEmpty {
             let lower = rawMsg.lowercased()
-            if lower.contains("dynamic qr check in refused") {
+            if lower.contains("dynamic qr check in refused") || lower.contains("dynamic_qr_check_in_refused") {
                 return "动态二维码签到被拒绝（\(rawMsg)）"
             }
             if lower.contains("qr code expired") || lower.contains("qrcode expired") {
@@ -850,6 +894,439 @@ final class CheckInOrchestrator: Sendable {
             bestFailure: FailureCandidate?,
             traces: [AttemptTrace]
         )
+    }
+
+    private func shouldRunQrVerify(for ticket: QrTicket) -> Bool {
+        guard profile.endpoint("qrVerify") != nil,
+              profile.endpoint("checkinVerifiedTicket") != nil else {
+            return false
+        }
+        guard ticket.kind == .dynamicCheckin else {
+            return false
+        }
+        guard !ticket.raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        if let url = ticket.url, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private func resolveQrVerifyTimeMs(for ticket: QrTicket) -> Int64 {
+        let nowMs = RainCheckTime.nowMillis()
+        if let rawT = ticket.timestamp?.trimmingCharacters(in: .whitespacesAndNewlines),
+           rawT.count == 13,
+           rawT.allSatisfy({ $0.isASCII && $0.isNumber }),
+           let qrTs = Int64(rawT),
+           qrTs > nowMs,
+           (qrTs - nowMs) <= 30_000 {
+            return qrTs
+        }
+        return nowMs
+    }
+
+    /// 实网抓包实证动态二维码两步核验流程：
+    /// 1) `POST /api/v3/mini-program/qr-code/verify` 提交 `{"qrContent": rawQr, "qrTime": nowMs}` 换取 `lessonId` + 短效 `ticket`；
+    ///    若 `X-Client: miniprogram` 在 Web 会话下返回鉴权失败或 400/403，自动以 `X-Client: web` 重试；
+    /// 2) `POST /api/v3/lesson/checkin` 提交 `{"source": 1, "lessonId": ..., "ticket": ...}`；
+    ///    若 `X-Client: miniprogram` 遭遇 `50000 UNAUTHENTICATED` / `401`，立即复用同一短效 `ticket` 以 `X-Client: web` 重试。
+    private func executeQrVerifyFlow(
+        ticket: QrTicket,
+        startedMs: Int64,
+        account: inout Account,
+        credentialsRefreshed: inout Bool,
+        existingTraces: [AttemptTrace]
+    ) async -> AppScanOutcome {
+        var localTraces: [AttemptTrace] = []
+        var bestVerifyFailure: FailureCandidate?
+        let qrTimeMs = resolveQrVerifyTimeMs(for: ticket)
+        let verifyVars: [String: TemplateValue] = [
+            "qrRaw": .string(ticket.raw),
+            "qrTime": .int(Int(qrTimeMs))
+        ]
+        let base = "\(account.scheme)://\(account.host)"
+
+        let step1Call = await callEndpointForAppScan(
+            endpointKey: "qrVerify",
+            variables: verifyVars,
+            strategyId: Self.qrVerifyStrategyId,
+            markOkOnSuccess: false,
+            account: &account,
+            credentialsRefreshed: &credentialsRefreshed
+        )
+        localTraces.append(contentsOf: step1Call.traces)
+
+        if Task.isCancelled {
+            return .terminal(
+                SignResult(
+                    accountId: account.id,
+                    accountLabel: account.label,
+                    host: account.host,
+                    state: .failed,
+                    strategyId: Self.qrVerifyStrategyId,
+                    httpStatus: step1Call.result.httpStatus,
+                    businessCode: step1Call.result.businessCode,
+                    message: "签到任务已取消",
+                    elapsedMs: max(0, RainCheckTime.nowMillis() - startedMs),
+                    attempts: existingTraces + localTraces,
+                    timestampMs: RainCheckTime.nowMillis(),
+                    refreshedAccount: credentialsRefreshed ? account : nil
+                )
+            )
+        }
+
+        // 未实现 /api/v3/mini-program/qr-code/verify（404 / 405）时，直接低延迟回退到 APP_SCAN_CHECKIN
+        if step1Call.result.httpStatus == 404 || step1Call.result.httpStatus == 405 {
+            updateBestFailure(
+                &bestVerifyFailure,
+                with: FailureCandidate(
+                    priority: 100,
+                    state: .failed,
+                    strategyId: Self.qrVerifyStrategyId,
+                    httpStatus: step1Call.result.httpStatus,
+                    businessCode: step1Call.result.businessCode,
+                    message: mapServerDiagnosticMessage(for: step1Call.result)
+                )
+            )
+            return .fallback(discoveredContext: nil, bestFailure: bestVerifyFailure, traces: localTraces)
+        }
+
+        var effectiveStep1 = step1Call
+        var effectiveStep1StrategyId = Self.qrVerifyStrategyId
+        var step1UsedWebClient = false
+
+        let shouldRetryStep1WithWeb = !step1Call.result.ok
+            && (step1Call.state == .authExpired
+                || step1Call.result.httpStatus == 400
+                || step1Call.result.httpStatus == 403)
+        if shouldRetryStep1WithWeb && !Task.isCancelled {
+            let webStep1Call = await callEndpointForAppScan(
+                endpointKey: "qrVerify",
+                variables: verifyVars,
+                strategyId: Self.qrVerifyWebStrategyId,
+                referer: "\(base)/v2/web/index",
+                extraHeaders: ["X-Client": "web"],
+                markOkOnSuccess: false,
+                account: &account,
+                credentialsRefreshed: &credentialsRefreshed
+            )
+            localTraces.append(contentsOf: webStep1Call.traces)
+
+            if Task.isCancelled {
+                return .terminal(
+                    SignResult(
+                        accountId: account.id,
+                        accountLabel: account.label,
+                        host: account.host,
+                        state: .failed,
+                        strategyId: Self.qrVerifyWebStrategyId,
+                        httpStatus: webStep1Call.result.httpStatus,
+                        businessCode: webStep1Call.result.businessCode,
+                        message: "签到任务已取消",
+                        elapsedMs: max(0, RainCheckTime.nowMillis() - startedMs),
+                        attempts: existingTraces + localTraces,
+                        timestampMs: RainCheckTime.nowMillis(),
+                        refreshedAccount: credentialsRefreshed ? account : nil
+                    )
+                )
+            }
+
+            if webStep1Call.result.ok {
+                effectiveStep1 = webStep1Call
+                effectiveStep1StrategyId = Self.qrVerifyWebStrategyId
+                step1UsedWebClient = true
+            } else if webStep1Call.result.httpStatus != 404
+                        && webStep1Call.result.httpStatus != 405
+                        && webStep1Call.result.httpStatus != 400 {
+                effectiveStep1 = webStep1Call
+                effectiveStep1StrategyId = Self.qrVerifyWebStrategyId
+            }
+        }
+
+        let verifyResult = effectiveStep1.result
+        let verifyState = effectiveStep1.state
+        let verifyDiagMsg = mapServerDiagnosticMessage(for: verifyResult)
+
+        // Step 1 鉴权失败：不直接误杀，交给后续 APP_SCAN_CHECKIN / Web 兜底链验证
+        if verifyState == .authExpired {
+            updateBestFailure(
+                &bestVerifyFailure,
+                with: FailureCandidate(
+                    priority: 140,
+                    state: .authExpired,
+                    strategyId: effectiveStep1StrategyId,
+                    httpStatus: verifyResult.httpStatus,
+                    businessCode: verifyResult.businessCode,
+                    message: verifyDiagMsg
+                )
+            )
+            return .fallback(discoveredContext: nil, bestFailure: bestVerifyFailure, traces: localTraces)
+        }
+
+        if verifyResult.httpStatus == 404 || verifyResult.httpStatus == 405 {
+            updateBestFailure(
+                &bestVerifyFailure,
+                with: FailureCandidate(
+                    priority: 100,
+                    state: .failed,
+                    strategyId: effectiveStep1StrategyId,
+                    httpStatus: verifyResult.httpStatus,
+                    businessCode: verifyResult.businessCode,
+                    message: verifyDiagMsg
+                )
+            )
+            return .fallback(discoveredContext: nil, bestFailure: bestVerifyFailure, traces: localTraces)
+        }
+
+        if verifyResult.businessCode == 51203 {
+            let exactMsg = verifyResult.message?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? (verifyResult.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "二维码无效或已过期（51203）")
+                : "二维码无效或已过期（51203）"
+            let indicatesExpiry = matchesAnyKeyword(
+                exactMsg,
+                keywords: ["过期", "失效", "expired", "refused", "二维码已"]
+            )
+            if indicatesExpiry && stopWhenQrExpired {
+                return .terminal(
+                    SignResult(
+                        accountId: account.id,
+                        accountLabel: account.label,
+                        host: account.host,
+                        state: .qrExpired,
+                        strategyId: effectiveStep1StrategyId,
+                        httpStatus: verifyResult.httpStatus,
+                        businessCode: 51203,
+                        message: appendHostMismatchHintIfNeeded(
+                            message: exactMsg,
+                            account: account,
+                            ticket: ticket
+                        ),
+                        elapsedMs: max(0, RainCheckTime.nowMillis() - startedMs),
+                        attempts: existingTraces + localTraces,
+                        timestampMs: RainCheckTime.nowMillis(),
+                        refreshedAccount: credentialsRefreshed ? account : nil
+                    )
+                )
+            }
+            updateBestFailure(
+                &bestVerifyFailure,
+                with: FailureCandidate(
+                    priority: 400,
+                    state: indicatesExpiry ? .qrExpired : .failed,
+                    strategyId: effectiveStep1StrategyId,
+                    httpStatus: verifyResult.httpStatus,
+                    businessCode: 51203,
+                    message: exactMsg
+                )
+            )
+            return .fallback(discoveredContext: nil, bestFailure: bestVerifyFailure, traces: localTraces)
+        }
+
+        if verifyResult.httpStatus == -1 || (500...599).contains(verifyResult.httpStatus) {
+            if verifyState == .qrExpired && stopWhenQrExpired {
+                return .terminal(
+                    SignResult(
+                        accountId: account.id,
+                        accountLabel: account.label,
+                        host: account.host,
+                        state: .qrExpired,
+                        strategyId: effectiveStep1StrategyId,
+                        httpStatus: verifyResult.httpStatus,
+                        businessCode: verifyResult.businessCode,
+                        message: appendHostMismatchHintIfNeeded(
+                            message: verifyDiagMsg,
+                            account: account,
+                            ticket: ticket
+                        ),
+                        elapsedMs: max(0, RainCheckTime.nowMillis() - startedMs),
+                        attempts: existingTraces + localTraces,
+                        timestampMs: RainCheckTime.nowMillis(),
+                        refreshedAccount: credentialsRefreshed ? account : nil
+                    )
+                )
+            }
+            updateBestFailure(
+                &bestVerifyFailure,
+                with: FailureCandidate(
+                    priority: 200,
+                    state: .networkError,
+                    strategyId: effectiveStep1StrategyId,
+                    httpStatus: verifyResult.httpStatus,
+                    businessCode: verifyResult.businessCode,
+                    message: verifyDiagMsg
+                )
+            )
+            return .fallback(discoveredContext: nil, bestFailure: bestVerifyFailure, traces: localTraces)
+        }
+
+        if verifyResult.ok {
+            let dataObj = verifyResult.dataObject
+            let verifiedLessonId = dataObj?.firstNonBlankString("lessonId", "lesson_id")
+            let verifiedTicket = dataObj?.firstNonBlankString("ticket")
+            let verifiedClassroomId = dataObj?.firstNonBlankString("classroomId", "classroom_id")
+            let verifiedTitle = dataObj?.firstNonBlankString("title", "classroom_name")
+
+            if let lessonId = verifiedLessonId, !lessonId.isEmpty,
+               let serverTicket = verifiedTicket, !serverTicket.isEmpty {
+                let discoveredContext = LessonContext(
+                    lessonId: lessonId,
+                    classroomId: verifiedClassroomId ?? ticket.classroomId,
+                    name: verifiedTitle
+                )
+                let webReferer: String
+                if let cid = discoveredContext.classroomId, !cid.isEmpty {
+                    webReferer = "\(base)/v2/web/studentLog/\(cid)"
+                } else {
+                    webReferer = "\(base)/v2/web/index"
+                }
+                let checkinVars: [String: TemplateValue] = [
+                    "lessonId": .string(lessonId),
+                    "ticket": .string(serverTicket)
+                ]
+
+                if step1UsedWebClient {
+                    let webStep2Call = await callEndpointForAppScan(
+                        endpointKey: "checkinVerifiedTicket",
+                        variables: checkinVars,
+                        strategyId: Self.qrVerifyWebStrategyId,
+                        referer: webReferer,
+                        extraHeaders: ["X-Client": "web"],
+                        markOkOnSuccess: true,
+                        account: &account,
+                        credentialsRefreshed: &credentialsRefreshed
+                    )
+                    localTraces.append(contentsOf: webStep2Call.traces)
+
+                    if let terminal = evaluateAppScanStep2(
+                        call: webStep2Call,
+                        strategyId: Self.qrVerifyWebStrategyId,
+                        ticket: ticket,
+                        startedMs: startedMs,
+                        account: account,
+                        credentialsRefreshed: credentialsRefreshed,
+                        allTraces: existingTraces + localTraces,
+                        bestFailure: &bestVerifyFailure,
+                        abortOnAuthExpired: false
+                    ) {
+                        return .terminal(terminal)
+                    }
+                } else {
+                    let step2Call = await callEndpointForAppScan(
+                        endpointKey: "checkinVerifiedTicket",
+                        variables: checkinVars,
+                        strategyId: Self.qrVerifyStrategyId,
+                        markOkOnSuccess: true,
+                        account: &account,
+                        credentialsRefreshed: &credentialsRefreshed
+                    )
+                    localTraces.append(contentsOf: step2Call.traces)
+
+                    if step2Call.state == .authExpired && !Task.isCancelled {
+                        // Web sessionid 在 X-Client: miniprogram 下返回 50000 UNAUTHENTICATED 时，
+                        // 立即携带同一服务端短效 ticket 以 X-Client: web 重试 /api/v3/lesson/checkin
+                        let webRetryCall = await callEndpointForAppScan(
+                            endpointKey: "checkinVerifiedTicket",
+                            variables: checkinVars,
+                            strategyId: Self.qrVerifyWebStrategyId,
+                            referer: webReferer,
+                            extraHeaders: ["X-Client": "web"],
+                            markOkOnSuccess: true,
+                            account: &account,
+                            credentialsRefreshed: &credentialsRefreshed
+                        )
+                        localTraces.append(contentsOf: webRetryCall.traces)
+
+                        if let terminal = evaluateAppScanStep2(
+                            call: webRetryCall,
+                            strategyId: Self.qrVerifyWebStrategyId,
+                            ticket: ticket,
+                            startedMs: startedMs,
+                            account: account,
+                            credentialsRefreshed: credentialsRefreshed,
+                            allTraces: existingTraces + localTraces,
+                            bestFailure: &bestVerifyFailure,
+                            abortOnAuthExpired: false
+                        ) {
+                            return .terminal(terminal)
+                        }
+                    } else if let terminal = evaluateAppScanStep2(
+                        call: step2Call,
+                        strategyId: Self.qrVerifyStrategyId,
+                        ticket: ticket,
+                        startedMs: startedMs,
+                        account: account,
+                        credentialsRefreshed: credentialsRefreshed,
+                        allTraces: existingTraces + localTraces,
+                        bestFailure: &bestVerifyFailure,
+                        abortOnAuthExpired: true
+                    ) {
+                        return .terminal(terminal)
+                    }
+                }
+
+                return .fallback(
+                    discoveredContext: discoveredContext,
+                    bestFailure: bestVerifyFailure,
+                    traces: localTraces
+                )
+            }
+
+            if let lessonId = verifiedLessonId, !lessonId.isEmpty {
+                let discoveredContext = LessonContext(
+                    lessonId: lessonId,
+                    classroomId: verifiedClassroomId ?? ticket.classroomId,
+                    name: verifiedTitle
+                )
+                return .fallback(discoveredContext: discoveredContext, bestFailure: nil, traces: localTraces)
+            }
+
+            // 未返回可识别的 lessonId/ticket（如非标准或测试服务）：无缝回退 APP_SCAN_CHECKIN
+            return .fallback(discoveredContext: nil, bestFailure: nil, traces: localTraces)
+        }
+
+        if verifyState == .qrExpired && stopWhenQrExpired {
+            return .terminal(
+                SignResult(
+                    accountId: account.id,
+                    accountLabel: account.label,
+                    host: account.host,
+                    state: .qrExpired,
+                    strategyId: effectiveStep1StrategyId,
+                    httpStatus: verifyResult.httpStatus,
+                    businessCode: verifyResult.businessCode,
+                    message: appendHostMismatchHintIfNeeded(
+                        message: verifyDiagMsg,
+                        account: account,
+                        ticket: ticket
+                    ),
+                    elapsedMs: max(0, RainCheckTime.nowMillis() - startedMs),
+                    attempts: existingTraces + localTraces,
+                    timestampMs: RainCheckTime.nowMillis(),
+                    refreshedAccount: credentialsRefreshed ? account : nil
+                )
+            )
+        }
+
+        updateBestFailure(
+            &bestVerifyFailure,
+            with: FailureCandidate(
+                priority: failurePriority(
+                    state: verifyState,
+                    strategyId: effectiveStep1StrategyId,
+                    httpStatus: verifyResult.httpStatus,
+                    businessCode: verifyResult.businessCode,
+                    isHtmlBody: verifyResult.isHtmlBody,
+                    hasJsonMessage: !(verifyResult.message?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                ),
+                state: verifyState,
+                strategyId: effectiveStep1StrategyId,
+                httpStatus: verifyResult.httpStatus,
+                businessCode: verifyResult.businessCode,
+                message: verifyDiagMsg
+            )
+        )
+        return .fallback(discoveredContext: nil, bestFailure: bestVerifyFailure, traces: localTraces)
     }
 
     private func shouldRunAppScan(for ticket: QrTicket) -> Bool {
@@ -1904,8 +2381,11 @@ final class CheckInOrchestrator: Sendable {
             return 200
         }
         if businessCode != nil || hasJsonMessage || state == .notInClass {
-            let isAppScan = (strategyId == Self.appScanStrategyId || strategyId == Self.appScanWebStrategyId)
-            return isAppScan ? 360 : 300
+            let isPrimaryFlow = strategyId == Self.qrVerifyStrategyId
+                || strategyId == Self.qrVerifyWebStrategyId
+                || strategyId == Self.appScanStrategyId
+                || strategyId == Self.appScanWebStrategyId
+            return isPrimaryFlow ? 360 : 300
         }
         return 120
     }

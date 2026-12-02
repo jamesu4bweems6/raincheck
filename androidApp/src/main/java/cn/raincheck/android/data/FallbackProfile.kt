@@ -145,6 +145,22 @@ internal object FallbackProfile {
                 auth = true,
                 note = "IPA 实证查询参数名为 lesson_id",
             ),
+            "qrVerify" to EndpointSpec(
+                method = "POST",
+                path = "/api/v3/mini-program/qr-code/verify",
+                body = body("qrContent" to "{qrRaw}", "qrTime" to "{qrTime}"),
+                auth = true,
+                note = "实网抓包实证：动态二维码核验第一步，提交原始二维码 URL 与毫秒时间戳换取服务端签发的 lessonId 与短效 ticket",
+                headers = linkedMapOf("X-Client" to "miniprogram"),
+            ),
+            "checkinVerifiedTicket" to EndpointSpec(
+                method = "POST",
+                path = "/api/v3/lesson/checkin",
+                body = body("source" to 1, "lessonId" to "{lessonId}", "ticket" to "{ticket}"),
+                auth = true,
+                note = "实网抓包实证：动态二维码签到第二步，携带 qr-code/verify 签发的短效 ticket 与 source=1 提交课堂签到",
+                headers = linkedMapOf("X-Client" to "miniprogram"),
+            ),
             "appScan" to EndpointSpec(
                 method = "POST",
                 path = "/api/v3/app/scan",

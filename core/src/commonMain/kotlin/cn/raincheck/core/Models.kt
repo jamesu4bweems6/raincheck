@@ -12,6 +12,25 @@ data class Edition(
 ) {
     val baseUrl: String get() = "$scheme://$host"
 
+    val shortLabel: String
+        get() = when (id.lowercase()) {
+            "www" -> "雨课堂"
+            "pro" -> "雨课堂 Pro"
+            "tsinghua" -> "荷塘雨课堂"
+            "changjiang" -> "长江雨课堂"
+            "huanghe" -> "黄河雨课堂"
+            "xuetangx" -> "学堂在线"
+            "mock" -> "本地演练"
+            else -> {
+                val parenIdx = label.indexOf('（')
+                if (parenIdx > 0) {
+                    label.substring(0, parenIdx).trim().ifEmpty { label }
+                } else {
+                    label
+                }
+            }
+        }
+
     companion object {
         val WWW = Edition("www", "雨课堂", "www.yuketang.cn")
         val PRO = Edition("pro", "雨课堂 Pro（荷塘/专业版）", "pro.yuketang.cn")
@@ -24,19 +43,21 @@ data class Edition(
         val presets: List<Edition> = listOf(WWW, PRO, TSINGHUA, CHANGJIANG, HUANGHE, XUETANGX, MOCK)
 
         fun fromHost(host: String, scheme: String? = null): Edition {
-            val matched = presets.firstOrNull { it.host.equals(host, ignoreCase = true) }
+            val normalizedHost = host.trim()
+            val effectiveScheme = scheme?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            val matched = presets.firstOrNull { it.host.equals(normalizedHost, ignoreCase = true) }
             if (matched != null) {
-                return if (scheme != null && !scheme.equals(matched.scheme, ignoreCase = true)) {
-                    matched.copy(scheme = scheme.lowercase())
+                return if (effectiveScheme != null && !effectiveScheme.equals(matched.scheme, ignoreCase = true)) {
+                    matched.copy(scheme = effectiveScheme)
                 } else {
                     matched
                 }
             }
             return Edition(
-                id = host,
-                label = host,
-                host = host,
-                scheme = scheme?.lowercase() ?: "https",
+                id = normalizedHost,
+                label = normalizedHost,
+                host = normalizedHost,
+                scheme = effectiveScheme ?: "https",
             )
         }
     }
@@ -64,10 +85,22 @@ data class Account(
     val userId: String? = null,
     val note: String = "",
 ) {
-    val edition: Edition get() = Edition(id = host, label = host, host = host, scheme = scheme)
+    val edition: Edition get() = Edition.fromHost(host, scheme)
 
     val hasCredential: Boolean
         get() = !bearer.isNullOrBlank() || !sessionId.isNullOrBlank()
+
+    val authKindLabel: String
+        get() {
+            val hasBearer = !bearer.isNullOrBlank()
+            val hasSession = !sessionId.isNullOrBlank()
+            return when {
+                hasBearer && hasSession -> "Bearer + Cookie"
+                hasBearer -> "Bearer Token"
+                hasSession -> "Cookie 会话"
+                else -> "未配置"
+            }
+        }
 
     /** 返回脱敏后的凭据展示串；短凭据全量遮蔽，避免前缀泄露过多熵。 */
     fun maskedCredential(): String {
@@ -79,9 +112,20 @@ data class Account(
             else -> raw.take(4) + "…" + raw.takeLast(3)
         }
     }
+
+    companion object {
+        /** 判断标签是否为空或自动生成的占位名（校验通过时可安全升级为服务端真实用户名）。 */
+        fun isPlaceholderLabel(label: String): Boolean {
+            val trimmed = label.trim()
+            return trimmed.isEmpty() ||
+                trimmed.startsWith("雨课堂用户(") ||
+                trimmed.startsWith("账号 ")
+        }
+    }
 }
 
 /** 二维码类型。 */
+@Serializable
 enum class TicketKind {
     /** 老师端动态签到码：带 c/t/s 参数，几秒一轮换。 */
     DYNAMIC_CHECKIN,
@@ -93,10 +137,19 @@ enum class TicketKind {
     LOGIN,
 
     /** 无法识别的文本。 */
-    UNKNOWN,
+    UNKNOWN;
+
+    val displayTitle: String
+        get() = when (this) {
+            DYNAMIC_CHECKIN -> "动态签到码"
+            LESSON_ONLY -> "课堂签到"
+            LOGIN -> "登录二维码"
+            UNKNOWN -> "未识别内容"
+        }
 }
 
 /** 解析后的二维码。 */
+@Serializable
 data class QrTicket(
     val raw: String,
     val kind: TicketKind,
@@ -111,6 +164,15 @@ data class QrTicket(
     val timestamp: String? get() = params["t"]
     val signature: String? get() = params["s"]
     val version: String? get() = params["v"]
+
+    /** 解析动态码时间戳 `t`（自动兼容 10 位秒级与 13 位毫秒级时间戳）。 */
+    val issuedAtEpochSeconds: Double?
+        get() {
+            val rawTimestamp = timestamp?.trim() ?: return null
+            val numeric = rawTimestamp.toDoubleOrNull() ?: return null
+            if (!numeric.isFinite() || numeric <= 0.0) return null
+            return if (numeric > 10_000_000_000.0) numeric / 1000.0 else numeric
+        }
 
     /** 生成给 UI 看的一行摘要。 */
     fun summary(): String = when (kind) {

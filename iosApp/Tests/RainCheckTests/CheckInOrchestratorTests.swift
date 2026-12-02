@@ -552,6 +552,12 @@ final class CheckInOrchestratorTests: XCTestCase {
         let session = MockNetworkSupport.makeSession { request in
             networkCalls.withLock { $0 += 1 }
             let path = request.url?.path ?? ""
+            if path == "/api/v3/mini-program/qr-code/verify" {
+                return .json(
+                    200,
+                    #"{"code":0,"msg":"OK","data":{"lessonId":"1529274209982060032","role":5,"ticket":"d4dfdeb3"}}"#
+                )
+            }
             if path == "/api/v3/app/scan" {
                 return .json(
                     200,
@@ -600,11 +606,11 @@ final class CheckInOrchestratorTests: XCTestCase {
         }
 
         XCTAssertFalse(store.isCheckingIn)
-        XCTAssertEqual(networkCalls.get(), 2, "官方两步扫码应执行 app/scan + lesson/checkin")
+        XCTAssertEqual(networkCalls.get(), 2, "动态码两步核验应执行 qr-code/verify + lesson/checkin")
         XCTAssertEqual(checkinCalls.get(), 1)
         XCTAssertEqual(store.results.count, 1)
         XCTAssertEqual(store.results.first?.state, SignState.success)
-        XCTAssertEqual(store.results.first?.strategyId, "APP_SCAN_CHECKIN")
+        XCTAssertEqual(store.results.first?.strategyId, CheckInOrchestrator.qrVerifyStrategyId)
         XCTAssertEqual(store.accounts.first?.bearer, rotatedToken, "轮换后的新凭据应安全回填到账号池")
         XCTAssertEqual(vault.load().first?.bearer, rotatedToken, "轮换后的新凭据应同步持久化到 Vault")
 
@@ -1449,9 +1455,12 @@ final class CheckInOrchestratorTests: XCTestCase {
         XCTAssertEqual(result.refreshedAccount?.bearer, "app-scan-rotated-tok")
 
         let reqs = captured.get()
-        XCTAssertEqual(reqs.map(\.path), ["/api/v3/app/scan", "/api/v3/lesson/checkin"])
+        XCTAssertEqual(
+            reqs.map(\.path),
+            ["/api/v3/mini-program/qr-code/verify", "/api/v3/app/scan", "/api/v3/lesson/checkin"]
+        )
 
-        let step1 = try XCTUnwrap(reqs.first)
+        let step1 = try XCTUnwrap(reqs.first(where: { $0.path == "/api/v3/app/scan" }))
         XCTAssertEqual(step1.xClient, "app")
         XCTAssertEqual(step1.cachePolicyRaw, URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData.rawValue)
         XCTAssertEqual(step1.body?["url"]?.stringValue, rawQr, "app/scan 必须原样提交 ticket.raw")
@@ -1464,6 +1473,7 @@ final class CheckInOrchestratorTests: XCTestCase {
         XCTAssertEqual(step2.body?["joinIfNotIn"]?.boolValue, true)
 
         // 服务端识别为 login / classroom 时立即终止，不继续盲打签到接口
+        let opaqueScanTicket = QrCodeParser.parse("https://www.yuketang.cn/v/index/opaque-code", profile: profile)
         let loginCalls = LockedBox(0)
         let loginOrch = makeOrchestrator(profile: profile) { request in
             loginCalls.withLock { $0 += 1 }
@@ -1472,7 +1482,7 @@ final class CheckInOrchestratorTests: XCTestCase {
             }
             return .json(200, #"{"code":0,"msg":"不应继续调用"}"#)
         }
-        let loginRes = await loginOrch.checkIn(account: makeAccount(), ticket: ticket)
+        let loginRes = await loginOrch.checkIn(account: makeAccount(), ticket: opaqueScanTicket)
         XCTAssertEqual(loginCalls.get(), 1)
         XCTAssertEqual(loginRes.state, .notInClass)
         XCTAssertTrue(loginRes.message.contains("登录二维码"))
@@ -1485,7 +1495,7 @@ final class CheckInOrchestratorTests: XCTestCase {
             }
             return .json(200, #"{"code":0,"msg":"不应继续调用"}"#)
         }
-        let classroomRes = await classroomOrch.checkIn(account: makeAccount(), ticket: ticket)
+        let classroomRes = await classroomOrch.checkIn(account: makeAccount(), ticket: opaqueScanTicket)
         XCTAssertEqual(classroomCalls.get(), 1)
         XCTAssertEqual(classroomRes.state, .notInClass)
         XCTAssertTrue(classroomRes.message.contains("889900"))
@@ -1505,7 +1515,7 @@ final class CheckInOrchestratorTests: XCTestCase {
         let res51203 = await orch51203.checkIn(account: makeAccount(), ticket: ticket)
         XCTAssertEqual(calls51203.get(), 1)
         XCTAssertEqual(res51203.state, .qrExpired)
-        XCTAssertEqual(res51203.strategyId, "APP_SCAN_CHECKIN")
+        XCTAssertEqual(res51203.strategyId, CheckInOrchestrator.qrVerifyStrategyId)
         XCTAssertEqual(res51203.businessCode, 51203)
         XCTAssertTrue(res51203.message.contains("动态二维码已过期，请重新扫码"))
         XCTAssertTrue(res51203.diagnosticReason.contains("51203"))
@@ -1721,6 +1731,12 @@ final class CheckInOrchestratorTests: XCTestCase {
             authCalls.withLock { $0[auth, default: 0] += 1 }
 
             let path = request.url?.path ?? ""
+            if path == "/api/v3/mini-program/qr-code/verify" {
+                if auth == "Bearer tok-b" && !allowBToSucceed.get() {
+                    return .json(200, #"{"code":51203,"msg":"动态二维码已过期，请重扫"}"#)
+                }
+                return .json(200, #"{"code":0,"data":{"lessonId":"900001","role":5,"ticket":"d4dfdeb3"}}"#)
+            }
             if path == "/api/v3/app/scan" {
                 if auth == "Bearer tok-b" && !allowBToSucceed.get() {
                     return .json(200, #"{"code":51203,"msg":"动态二维码已过期，请重扫"}"#)
@@ -1943,7 +1959,7 @@ final class CheckInOrchestratorTests: XCTestCase {
 
         let session = MockNetworkSupport.makeSession { request in
             let path = request.url?.path ?? ""
-            if path == "/api/v3/app/scan" {
+            if path == "/api/v3/mini-program/qr-code/verify" || path == "/api/v3/app/scan" {
                 return .json(
                     200,
                     #"{"code":51203,"msg":"动态二维码已过期","debug":"sessionid=SECRET_SNIPPET_SID_333"}"#
@@ -1998,7 +2014,7 @@ final class CheckInOrchestratorTests: XCTestCase {
         XCTAssertFalse(latest.ticketRaw.contains("SECRET_URL_TOK_555"))
         XCTAssertNil(latest.results.first?.refreshedAccount)
         let latestTrace = try XCTUnwrap(latest.results.first?.attempts.first)
-        XCTAssertEqual(latestTrace.strategyId, "APP_SCAN_CHECKIN")
+        XCTAssertEqual(latestTrace.strategyId, CheckInOrchestrator.qrVerifyStrategyId)
         XCTAssertEqual(latestTrace.businessCode, 51203)
         XCTAssertEqual(latestTrace.httpStatus, 200)
         XCTAssertNotNil(latestTrace.rawSnippet)
@@ -2013,7 +2029,7 @@ final class CheckInOrchestratorTests: XCTestCase {
         // 2) 磁盘 JSON 持久化、零明文凭据与排除 iCloud 备份校验
         let diskData = try Data(contentsOf: historyURL)
         let diskText = try XCTUnwrap(String(data: diskData, encoding: .utf8))
-        XCTAssertTrue(diskText.contains("APP_SCAN_CHECKIN"))
+        XCTAssertTrue(diskText.contains(CheckInOrchestrator.qrVerifyStrategyId))
         XCTAssertTrue(diskText.contains("动态二维码已过期"))
         for secret in [
             "SECRET_ACC_BEARER_111",
@@ -2044,7 +2060,7 @@ final class CheckInOrchestratorTests: XCTestCase {
 
         let reportText = latest.diagnosticReportText
         XCTAssertTrue(reportText.contains("测试同学"))
-        XCTAssertTrue(reportText.contains("APP_SCAN_CHECKIN"))
+        XCTAssertTrue(reportText.contains(CheckInOrchestrator.qrVerifyStrategyId))
         XCTAssertFalse(reportText.contains("SECRET_URL_TOK_555"))
         XCTAssertFalse(reportText.contains("SECRET_SNIPPET_SID_333"))
 
@@ -2453,23 +2469,26 @@ final class CheckInOrchestratorTests: XCTestCase {
         XCTAssertEqual(discoverCallsA.get(), 0, "Step 1 已取得 lessonId，不得触发 discoverActiveLesson")
 
         let reqsA = capturedA.get()
-        XCTAssertEqual(reqsA.count, 3)
-        XCTAssertEqual(reqsA[0].path, "/api/v3/app/scan")
-        XCTAssertEqual(reqsA[0].xClient, "app")
-        XCTAssertEqual(reqsA[0].sessionHeader, "web-sid-valid-001", "x-client: app 应同步附带 sessionid 请求头")
+        XCTAssertEqual(reqsA.count, 4)
+        XCTAssertEqual(reqsA[0].path, "/api/v3/mini-program/qr-code/verify")
+        XCTAssertEqual(reqsA[0].xClient, "miniprogram")
         XCTAssertEqual(reqsA[0].xUid, "54321")
-        XCTAssertEqual(reqsA[1].path, "/api/v3/lesson/checkin")
+        XCTAssertEqual(reqsA[1].path, "/api/v3/app/scan")
         XCTAssertEqual(reqsA[1].xClient, "app")
-        XCTAssertEqual(reqsA[1].sessionHeader, "web-sid-valid-001")
-        XCTAssertEqual(reqsA[1].source, 21)
+        XCTAssertEqual(reqsA[1].sessionHeader, "web-sid-valid-001", "x-client: app 应同步附带 sessionid 请求头")
+        XCTAssertEqual(reqsA[1].xUid, "54321")
         XCTAssertEqual(reqsA[2].path, "/api/v3/lesson/checkin")
-        XCTAssertEqual(reqsA[2].xClient, "web", "x-client: app 返回 50000 UNAUTHENTICATED 后应以 X-Client: web 重试")
-        XCTAssertNil(reqsA[2].sessionHeader, "X-Client: web 重试不得附带 App 专用 sessionid 请求头")
-        XCTAssertNil(reqsA[2].xUid, "X-Client: web 重试不得附带 App 专用 X-UID 请求头")
-        XCTAssertNil(reqsA[2].auth)
-        XCTAssertTrue(reqsA[2].cookie?.contains("sessionid=web-sid-valid-001") == true)
+        XCTAssertEqual(reqsA[2].xClient, "app")
+        XCTAssertEqual(reqsA[2].sessionHeader, "web-sid-valid-001")
         XCTAssertEqual(reqsA[2].source, 21)
-        XCTAssertEqual(reqsA[2].lessonId, "1827403873791691776")
+        XCTAssertEqual(reqsA[3].path, "/api/v3/lesson/checkin")
+        XCTAssertEqual(reqsA[3].xClient, "web", "x-client: app 返回 50000 UNAUTHENTICATED 后应以 X-Client: web 重试")
+        XCTAssertNil(reqsA[3].sessionHeader, "X-Client: web 重试不得附带 App 专用 sessionid 请求头")
+        XCTAssertNil(reqsA[3].xUid, "X-Client: web 重试不得附带 App 专用 X-UID 请求头")
+        XCTAssertNil(reqsA[3].auth)
+        XCTAssertTrue(reqsA[3].cookie?.contains("sessionid=web-sid-valid-001") == true)
+        XCTAssertEqual(reqsA[3].source, 21)
+        XCTAssertEqual(reqsA[3].lessonId, "1827403873791691776")
 
         // 2) 若 source=21 在 app 与 web 均返回 50000 UNAUTHENTICATED，继续复用 lessonId 回退到 LESSON_DESKTOP (X-Client: web, source=1) 成功
         let opaqueTicket = QrCodeParser.parse("https://www.yuketang.cn/v/index/short-ticket/opaque-qr", profile: profile)
@@ -2548,5 +2567,211 @@ final class CheckInOrchestratorTests: XCTestCase {
         let resD = await orchD.checkIn(account: webOnlyAccount, ticket: opaqueTicket)
         XCTAssertEqual(resD.state, .authExpired)
         XCTAssertEqual(resD.businessCode, 50000)
+    }
+
+    func testDynamicQrVerifyTwoStepFlowMiniprogramAndWebFallback() async throws {
+        struct CapturedVerifyReq: Sendable {
+            let path: String
+            let xClient: String?
+            let xUid: String?
+            let auth: String?
+            let cookie: String?
+            let body: [String: TemplateValue]?
+        }
+
+        let profile = try TestBundleResources.loadProtocolProfile()
+        let rawQr = "https://www.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?c=d_FpYklkhcHm55cauI5vG0r6Lz5vWU0EhJwkzZX_jJE&t=1796192973993&s=6518B77991C275AD&v=2"
+        let ticket = QrCodeParser.parse(rawQr, profile: profile)
+        XCTAssertEqual(ticket.kind, .dynamicCheckin)
+
+        // 场景 1：实网 HAR 捕获链（qr-code/verify -> source=1 + 短效 8 位 ticket -> 200 OK）
+        let captured1 = LockedBox<[CapturedVerifyReq]>([])
+        let discover1 = LockedBox(0)
+        let mpAccount = Account(
+            id: "acc-mp-1",
+            label: "小程序账号",
+            host: "www.yuketang.cn",
+            scheme: "https",
+            bearer: "mp-jwt-token",
+            sessionId: nil,
+            csrfToken: nil,
+            enabled: true,
+            userId: "94878501"
+        )
+        let orch1 = makeOrchestrator(profile: profile) { request in
+            let path = request.url?.path ?? ""
+            let body = MockNetworkSupport.requestBodyJSON(from: request)
+            captured1.withLock {
+                $0.append(
+                    CapturedVerifyReq(
+                        path: path,
+                        xClient: MockNetworkSupport.headerValue("X-Client", in: request),
+                        xUid: MockNetworkSupport.headerValue("X-UID", in: request),
+                        auth: MockNetworkSupport.headerValue("Authorization", in: request),
+                        cookie: MockNetworkSupport.headerValue("Cookie", in: request),
+                        body: body
+                    )
+                )
+            }
+            if path == "/api/v3/classroom/on-lesson-upcoming-exam" {
+                discover1.withLock { $0 += 1 }
+                return .json(200, #"{"code":0,"data":{"onLessonClassrooms":[]}}"#)
+            }
+            if path == "/api/v3/mini-program/qr-code/verify" {
+                return .json(
+                    200,
+                    #"{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600","role":5,"ticket":"d4dfdeb3"}}"#
+                )
+            }
+            if path == "/api/v3/lesson/checkin",
+               body?["source"]?.intValue == 1,
+               body?["lessonId"]?.stringValue == "1831702775856601600",
+               body?["ticket"]?.stringValue == "d4dfdeb3" {
+                return .json(
+                    200,
+                    #"{"code":0,"msg":"OK","data":{"role":5,"lessonId":"1831702775856601600","lessonToken":"jwt-lesson"}}"#
+                )
+            }
+            return .json(200, #"{"code":50070,"msg":"DYNAMIC_QR_CHECK_IN_REFUSED","data":null}"#)
+        }
+
+        let res1 = await orch1.checkIn(account: mpAccount, ticket: ticket)
+        XCTAssertEqual(res1.state, .success)
+        XCTAssertEqual(res1.strategyId, CheckInOrchestrator.qrVerifyStrategyId)
+        XCTAssertEqual(discover1.get(), 0)
+        let reqs1 = captured1.get()
+        XCTAssertEqual(reqs1.map(\.path), ["/api/v3/mini-program/qr-code/verify", "/api/v3/lesson/checkin"])
+        XCTAssertEqual(reqs1[0].xClient, "miniprogram")
+        XCTAssertEqual(reqs1[0].xUid, "94878501")
+        XCTAssertEqual(reqs1[0].body?["qrContent"]?.stringValue, rawQr)
+        XCTAssertNotNil(reqs1[0].body?["qrTime"]?.intValue, "qrTime 必须以 JSON 整数毫秒时间戳发送")
+        XCTAssertEqual(reqs1[1].xClient, "miniprogram")
+        XCTAssertEqual(reqs1[1].body?["source"]?.intValue, 1)
+        XCTAssertEqual(reqs1[1].body?["lessonId"]?.stringValue, "1831702775856601600")
+        XCTAssertEqual(reqs1[1].body?["ticket"]?.stringValue, "d4dfdeb3")
+
+        // 场景 2：复现真实日志故障（Web 手机号登录账号 + 过期旧 Bearer）：
+        // qr-code/verify 在 X-Client: miniprogram 下返回 lessonId + 8 位 ticket，
+        // lesson/checkin 在 miniprogram 下返回 50000 UNAUTHENTICATED，
+        // 立即携同短效 ticket 切回 X-Client: web（并清理过期 Bearer）完成签到，彻底消除无票据 50070
+        let captured2 = LockedBox<[CapturedVerifyReq]>([])
+        let webDualAccount = Account(
+            id: "acc-web-dual",
+            label: "Web登录含过期Bearer",
+            host: "www.yuketang.cn",
+            scheme: "https",
+            bearer: "expired-lesson-jwt",
+            sessionId: "web-sid-live-999",
+            csrfToken: "web-csrf-live-999",
+            enabled: true,
+            userId: "94878501"
+        )
+        let orch2 = makeOrchestrator(profile: profile) { request in
+            let path = request.url?.path ?? ""
+            let xClient = MockNetworkSupport.headerValue("X-Client", in: request)
+            let auth = MockNetworkSupport.headerValue("Authorization", in: request)
+            let body = MockNetworkSupport.requestBodyJSON(from: request)
+            captured2.withLock {
+                $0.append(
+                    CapturedVerifyReq(
+                        path: path,
+                        xClient: xClient,
+                        xUid: MockNetworkSupport.headerValue("X-UID", in: request),
+                        auth: auth,
+                        cookie: MockNetworkSupport.headerValue("Cookie", in: request),
+                        body: body
+                    )
+                )
+            }
+            if path == "/api/v3/mini-program/qr-code/verify" {
+                return .json(
+                    200,
+                    #"{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600","role":5,"ticket":"a1b2c3d4"}}"#
+                )
+            }
+            if path == "/api/v3/lesson/checkin" {
+                if xClient?.caseInsensitiveCompare("web") != .orderedSame {
+                    return .json(200, #"{"code":50000,"msg":"UNAUTHENTICATED","data":""}"#)
+                }
+                if auth != nil {
+                    return .json(200, #"{"code":50000,"msg":"UNAUTHENTICATED","data":""}"#)
+                }
+                if body?["source"]?.intValue == 1 && body?["ticket"]?.stringValue == "a1b2c3d4" {
+                    return .json(200, #"{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600"}}"#)
+                }
+                return .json(200, #"{"code":50070,"msg":"DYNAMIC_QR_CHECK_IN_REFUSED","data":null}"#)
+            }
+            return .json(404, #"{"code":40400}"#)
+        }
+
+        let res2 = await orch2.checkIn(account: webDualAccount, ticket: ticket)
+        XCTAssertEqual(res2.state, .success)
+        XCTAssertEqual(res2.strategyId, CheckInOrchestrator.qrVerifyWebStrategyId)
+        XCTAssertNil(res2.refreshedAccount?.bearer, "X-Client: web 纯 Cookie 恢复后应清理过期 Bearer")
+        XCTAssertEqual(res2.refreshedAccount?.sessionId, "web-sid-live-999")
+        let lastReq2 = try XCTUnwrap(captured2.get().last)
+        XCTAssertEqual(lastReq2.xClient, "web")
+        XCTAssertNil(lastReq2.xUid)
+        XCTAssertEqual(lastReq2.body?["ticket"]?.stringValue, "a1b2c3d4")
+
+        // 场景 3：qr-code/verify 本身在 X-Client: miniprogram 返回 50000 UNAUTHENTICATED，
+        // Step 1 自动切回 X-Client: web 取得短效 ticket 后，Step 2 直接以 X-Client: web 签到成功（零多余 miniprogram RTT）
+        let captured3 = LockedBox<[CapturedVerifyReq]>([])
+        let webOnlyAccount = Account(
+            id: "acc-web-only",
+            label: "纯Web会话账号",
+            host: "www.yuketang.cn",
+            scheme: "https",
+            bearer: nil,
+            sessionId: "web-sid-pure-111",
+            csrfToken: "web-csrf-pure-111",
+            enabled: true,
+            userId: "94878501"
+        )
+        let orch3 = makeOrchestrator(profile: profile) { request in
+            let path = request.url?.path ?? ""
+            let xClient = MockNetworkSupport.headerValue("X-Client", in: request)
+            let body = MockNetworkSupport.requestBodyJSON(from: request)
+            captured3.withLock {
+                $0.append(
+                    CapturedVerifyReq(
+                        path: path,
+                        xClient: xClient,
+                        xUid: MockNetworkSupport.headerValue("X-UID", in: request),
+                        auth: MockNetworkSupport.headerValue("Authorization", in: request),
+                        cookie: MockNetworkSupport.headerValue("Cookie", in: request),
+                        body: body
+                    )
+                )
+            }
+            if xClient?.caseInsensitiveCompare("web") != .orderedSame {
+                return .json(200, #"{"code":50000,"msg":"UNAUTHENTICATED","data":""}"#)
+            }
+            if path == "/api/v3/mini-program/qr-code/verify" {
+                return .json(
+                    200,
+                    #"{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600","role":5,"ticket":"f0e1d2c3"}}"#
+                )
+            }
+            if path == "/api/v3/lesson/checkin",
+               body?["source"]?.intValue == 1,
+               body?["ticket"]?.stringValue == "f0e1d2c3" {
+                return .json(200, #"{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600"}}"#)
+            }
+            return .json(200, #"{"code":50070,"msg":"DYNAMIC_QR_CHECK_IN_REFUSED","data":null}"#)
+        }
+
+        let res3 = await orch3.checkIn(account: webOnlyAccount, ticket: ticket)
+        XCTAssertEqual(res3.state, .success)
+        XCTAssertEqual(res3.strategyId, CheckInOrchestrator.qrVerifyWebStrategyId)
+        let reqs3 = captured3.get()
+        XCTAssertEqual(
+            reqs3.map { "\($0.path)|\($0.xClient ?? "")" },
+            [
+                "/api/v3/mini-program/qr-code/verify|miniprogram",
+                "/api/v3/mini-program/qr-code/verify|web",
+                "/api/v3/lesson/checkin|web"
+            ]
+        )
     }
 }

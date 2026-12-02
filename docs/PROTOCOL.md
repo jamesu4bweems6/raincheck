@@ -15,8 +15,9 @@
 
 - 从离线 ARM64 反汇编证据与公开桌面脚本综合判断，签到核心链路可分为：
   1. 账号会话获取（iOS 端 Web 手机号短信验证码登录、CLI/Android 扫码登录或导入已有会话凭据）；
-  2. **官方 App 两步扫码签到（IPA 1.3.6 ARM64 实证，Priority #1）**：先 `POST /api/v3/app/scan`（`{"url": "<原始二维码字符串>"}`，`x-client: app`）由服务端校验动态二维码签名并返回 `data.type="checkin"` 与 `data.value`（`lessonId`），紧接着立即 `POST /api/v3/lesson/checkin`（`{"source": 21, "lessonId": "<data.value>", "joinIfNotIn": true}`，`x-client: app`）——全程无需前置 `on-lesson-upcoming-exam`，首包直达以应对 5–8 秒刷新的动态码；
-  3. 课堂上下文查询与兜底策略链（当 `app/scan` 不可用或纯课堂号签到时，按需查询 `on-lesson-upcoming-exam` 并回退至 `DYN_TICKET_*` / `LESSON_*` / `QR_URL_*`）。
+  2. **动态二维码两步核验签到（实网 HAR 抓包实证，动态码 URL Priority #1）**：先 `POST /api/v3/mini-program/qr-code/verify`（`{"qrContent": "<原始二维码 URL>", "qrTime": <毫秒时间戳>}`，`X-Client: miniprogram`，若 Web 会话被拒自动切 `X-Client: web` 重试）换取服务端签发的 `lessonId` 与 8 位短效 `ticket`，紧接着立即 `POST /api/v3/lesson/checkin`（`{"source": 1, "lessonId": "<lessonId>", "ticket": "<ticket>"}`，若 `miniprogram` 遇 `50000 UNAUTHENTICATED` 自动携同 `ticket` 切 `X-Client: web` 重试）——全程无需前置 `on-lesson-upcoming-exam`，避免 Web 会话在 `app/scan` 链上遭遇 `50000` / 无票据 `50070` 消耗 8 秒动态码有效期；
+  3. **官方 App 两步扫码签到（IPA 1.3.6 ARM64 实证，非动态码 URL Priority #1 / 动态码无缝回退）**：先 `POST /api/v3/app/scan`（`{"url": "<原始二维码字符串>"}`，`x-client: app`）由服务端返回 `data.type="checkin"` 与 `data.value`（`lessonId`），再 `POST /api/v3/lesson/checkin`（`{"source": 21, "lessonId": "<data.value>", "joinIfNotIn": true}`，`x-client: app`）；
+  4. 课堂上下文查询与兜底策略链（当两步接口不可用或纯课堂号签到时，按需查询 `on-lesson-upcoming-exam` 并回退至 `DYN_TICKET_*` / `LESSON_*` / `QR_URL_*`）。
 - 动态二维码（老师端高频刷新）在公开桌面脚本中携带 `c / t / s / v` 参数；多账号场景下需在有效期内以并发方式提交（账号间并发、账号内策略串行回退）。
 - **必须透明披露的 4 项逆向未决风险**（摘自 `work/rainclassroom-ipa/report.md` 静态离线边界）：
   1. **第一方 1024-bit RSA 加密（`F-001`）**：`App.framework` 实存 `encrypt_helper.dart` / `simple_rsa3` 与 1024 位 RSA 密钥，静态分析未确认其具体加密哪些业务字段（如口令、登录参数或签到载荷）。
@@ -226,13 +227,21 @@ Content-Type: application/json; charset=UTF-8
 
 > **服务端动态码校验机制推断（离线边界）**：由于第二步仅提交 `{"source": 21, "lessonId": data.value, "joinIfNotIn": true}` 而不含 `c/t/s`，服务端必然在第一步 `POST /api/v3/app/scan` 内校验原始二维码的动态签名与时效，并记录当前用户的扫码授权状态（或直接放行该 `lessonId` 的 `source=21` 签到），从而使第二步免于触发 `50070`（`DYNAMIC QR CHECK IN REFUSED`）。
 
-### 4.3 兜底提交策略链（当 `APP_SCAN_CHECKIN` 不可用或纯课堂号签到时）
+### 4.2.1 实网实证动态二维码两步核验签到流（`QR_VERIFY_CHECKIN` — 动态码 URL Priority #1）
 
-若扫描到的是完整二维码 URL 或未知二维码串且 `profile.endpoints` 同时配置了 `appScan` 与 `checkinAppScan`，引擎优先执行 **`APP_SCAN_CHECKIN`**（不先调用 `on-lesson-upcoming-exam`，避免浪费动态码有效期；若第一步返回 `lessonId` 而第二步失败，会复用该 `lessonId` 省去发现请求）；若 `/api/v3/app/scan` 返回 HTTP 404/405/5xx 或输入为纯课堂号/裸 query 串，则按 `protocol/profile.json` 中 `strategies` 顺序逐个尝试，命中即停：
+真实课堂抓包（`POST /api/v3/mini-program/qr-code/verify` → `POST /api/v3/lesson/checkin`）实证：开启动态二维码签到（`qrCodeState=1`、`qrCodeExpireTime=8000`）的课堂中，直接将二维码 URL 里的 `c` 参数作为 `ticket` 提交、或不带 `ticket` 提交 `source=21/1`，均会收到 `50070 DYNAMIC_QR_CHECK_IN_REFUSED`。正确流程为：
+
+1. **第一步 `POST /api/v3/mini-program/qr-code/verify`**：发送 `{"qrContent": "<未修改的原始动态二维码 URL>", "qrTime": <13 位毫秒整数>}`（默认 `X-Client: miniprogram` 并附带 `X-UID`；若 Web 会话返回 `50000`/`401`/`400`/`403` 自动切 `X-Client: web` 重试），服务端校验动态签名后返回 `data.lessonId` 与 8 位短效 `data.ticket`。
+2. **第二步 `POST /api/v3/lesson/checkin`**：立即发送 `{"source": 1, "lessonId": "<data.lessonId>", "ticket": "<data.ticket>"}`；若 `X-Client: miniprogram` 遭遇 `50000 UNAUTHENTICATED` / `401`，立即复用同一短效 `ticket` 切换 `X-Client: web`（`QR_VERIFY_CHECKIN_WEB`）重试。若 `/api/v3/mini-program/qr-code/verify` 返回 `404`/`405`，则无缝回退至 `APP_SCAN_CHECKIN`。
+
+### 4.3 兜底提交策略链（当两步接口不可用或纯课堂号签到时）
+
+若扫描到的是动态二维码 URL 且 `profile.endpoints` 配置了 `qrVerify` 与 `checkinVerifiedTicket`，引擎优先执行 **`QR_VERIFY_CHECKIN`**；若返回 404/405 或非动态二维码 URL，则执行 **`APP_SCAN_CHECKIN`**；随后按 `protocol/profile.json` 中 `strategies` 顺序逐个尝试，命中即停：
 
 | # | 策略 ID | 请求 | 证据状态 |
 |---|---|---|---|
-| 0 | `APP_SCAN_CHECKIN` | `POST /api/v3/app/scan` `{"url":"<rawQr>"}` → `POST /api/v3/lesson/checkin` `{"source":21,"lessonId":"<value>","joinIfNotIn":true}`（`x-client: app`） | **IPA 1.3.6 ARM64 实证**（引擎内置 Priority #1 阶段，端点定义于 `profile.endpoints.{appScan,checkinAppScan}`） |
+| 0a | `QR_VERIFY_CHECKIN` / `QR_VERIFY_CHECKIN_WEB` | `POST /api/v3/mini-program/qr-code/verify` `{"qrContent":"<rawQr>","qrTime":<ms>}` → `POST /api/v3/lesson/checkin` `{"source":1,"lessonId":"<lessonId>","ticket":"<ticket>"}` | **实网 HAR 抓包实证**（动态二维码 URL Priority #1，支持 `miniprogram` → `web` 自动回退） |
+| 0b | `APP_SCAN_CHECKIN` / `APP_SCAN_CHECKIN_WEB` | `POST /api/v3/app/scan` `{"url":"<rawQr>"}` → `POST /api/v3/lesson/checkin` `{"source":21,"lessonId":"<value>","joinIfNotIn":true}`（`x-client: app` → `web`） | **IPA 1.3.6 ARM64 实证**（非动态码 URL Priority #1 / 动态码无缝回退） |
 | 1 | `DYN_TICKET_14` | `POST /api/v3/lesson/checkin` `{"lessonId":"<id>","source":14,"ticket":"<c>","t":"<t>","s":"<s>"}` | 路径获 IPA 实证；`source=14` 与 `ticket/t/s` 载荷 **`⚠️ 未实网验证（外部桌面脚本推断）`** |
 | 2 | `DYN_TICKET_5` | 同上，`source=5`（推断小程序来源） | 路径获 IPA 实证；`source=5` **`⚠️ 未实网验证（外部桌面脚本推断）`** |
 | 3 | `LESSON_DESKTOP` | `POST /api/v3/lesson/checkin` `{"lessonId":"<id>","source":1}` | 路径获 IPA 实证；`source=1` **`⚠️ 未实网验证（外部桌面脚本推断）`** |

@@ -36,6 +36,20 @@ fun JsonElement?.asNonNullBoolOrNull(): Boolean? {
     return primitive.booleanOrNull
 }
 
+/** 严格提取非空 JSON 字符串：拒绝 boolean / number / null 隐式转为字符串（如 `"false"` / `"0"`）。 */
+fun JsonElement?.asStrictNonBlankStringOrNull(): String? {
+    val primitive = this as? JsonPrimitive ?: return null
+    if (primitive is JsonNull || !primitive.isString) return null
+    return primitive.content.trim().takeIf { it.isNotEmpty() }
+}
+
+/** 严格提取 JSON 布尔字面量：仅接受真实 `true`/`false`，拒绝数值 `1`/`0` 与字符串 `"true"`。 */
+fun JsonElement?.asStrictBoolOrNull(): Boolean? {
+    val primitive = this as? JsonPrimitive ?: return null
+    if (primitive is JsonNull || primitive.isString) return null
+    return primitive.booleanOrNull
+}
+
 internal fun JsonObject.firstNonBlankString(vararg keys: String): String? =
     keys.firstNotNullOfOrNull { key ->
         this[key].asNonNullStringOrNull()?.takeIf { it.isNotBlank() }
@@ -214,7 +228,44 @@ data class ProtocolProfile(
     fun isAllowedQrUrl(url: String, account: Account? = null): Boolean =
         validateQrUrl(url, account) == null
 
-    private fun isAllowedCampusHttpsSubdomain(normalizedHostPort: String): Boolean {
+    /** 判断域名是否属于雨课堂官方多租户子域、协议白名单或已配置站点。 */
+    fun isHostAllowlisted(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        val cleaned = CredentialSanitizer.cleanHost(host).first
+        if (cleaned.isEmpty()) return false
+        val normalizedHttps = normalizeHostPort("https", cleaned)
+        val normalizedHttp = normalizeHostPort("http", cleaned)
+
+        if (isAllowedCampusHttpsSubdomain(normalizedHttps)) {
+            return true
+        }
+
+        if (qr.allowedUrlHosts.any { allowed ->
+                val trimmed = allowed.trim().lowercase()
+                trimmed.isNotEmpty() && (
+                    trimmed == cleaned ||
+                        normalizeHostPort("https", trimmed) == normalizedHttps ||
+                        normalizeHostPort("http", trimmed) == normalizedHttp
+                    )
+            }
+        ) {
+            return true
+        }
+
+        if (editions.any { ed ->
+                val edHost = ed.host.trim().lowercase()
+                if (edHost.isEmpty()) return@any false
+                val edNorm = normalizeHostPort(ed.scheme.lowercase(), edHost)
+                edHost == cleaned || edNorm == normalizedHttps || edNorm == normalizedHttp
+            }
+        ) {
+            return true
+        }
+
+        return false
+    }
+
+    internal fun isAllowedCampusHttpsSubdomain(normalizedHostPort: String): Boolean {
         if (normalizedHostPort.contains(':') || normalizedHostPort.startsWith("[")) return false
         val suffixes = listOf(".yuketang.cn", ".ykt.io")
         val matchedSuffix = suffixes.firstOrNull { normalizedHostPort.endsWith(it) } ?: return false
@@ -228,7 +279,7 @@ data class ProtocolProfile(
         }
     }
 
-    private fun normalizeHostPort(scheme: String, rawHost: String): String {
+    internal fun normalizeHostPort(scheme: String, rawHost: String): String {
         val lower = rawHost.trim().lowercase()
         return when {
             scheme == "https" && lower.endsWith(":443") -> lower.removeSuffix(":443")

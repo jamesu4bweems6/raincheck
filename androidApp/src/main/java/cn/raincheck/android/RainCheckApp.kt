@@ -2,15 +2,18 @@ package cn.raincheck.android
 
 import android.app.Application
 import android.util.Log
+import cn.raincheck.android.data.AccountStoring
 import cn.raincheck.android.data.EncryptedAccountStore
 import cn.raincheck.android.data.FallbackProfile
-import cn.raincheck.core.LoginService
+import cn.raincheck.android.data.FileCheckInHistoryStore
+import cn.raincheck.core.CheckInHistoryStoring
+import cn.raincheck.core.PhoneLoginClient
 import cn.raincheck.core.ProtocolProfile
 import cn.raincheck.core.RainCheckApi
 import cn.raincheck.core.SignInEngine
 
 /**
- * 进程级单例容器：协议配置、HTTP 客户端、登录服务、Keystore 加密账号仓库。
+ * 进程级单例容器：协议配置、HTTP 客户端、手机号验证码登录客户端、Keystore 加密账号仓库与持久化签到历史仓库。
  *
  * 网络客户端随进程存活，Activity 配置变更或切后台时不关闭，
  * 配合 `ViewModel` + `viewModelScope` 保证签到协程稳定执行完并实时回填会话。
@@ -21,9 +24,11 @@ class RainCheckApp : Application() {
         private set
     lateinit var api: RainCheckApi
         private set
-    lateinit var loginService: LoginService
+    lateinit var phoneLoginClient: PhoneLoginClient
         private set
-    lateinit var accountStore: EncryptedAccountStore
+    lateinit var accountStore: AccountStoring
+        private set
+    lateinit var historyStore: CheckInHistoryStoring
         private set
 
     /** assets 里的协议配置解析失败、退回内置完整配置时为 true。 */
@@ -34,9 +39,10 @@ class RainCheckApp : Application() {
         super.onCreate()
         instanceRef = this
         accountStore = EncryptedAccountStore(this)
+        historyStore = FileCheckInHistoryStore(this)
         profile = loadProfile()
         api = RainCheckApi(profile)
-        loginService = LoginService(api, profile)
+        phoneLoginClient = PhoneLoginClient(api)
         Log.i(
             TAG,
             "profile=${profile.name} editions=${profile.editions.size} endpoints=${profile.endpoints.size} " +
@@ -45,7 +51,7 @@ class RainCheckApp : Application() {
     }
 
     /** 构造绑定当前进程账号池回填回调的签到引擎（严格保留原有 enabled 状态）。 */
-    fun engineWith(log: (String) -> Unit): SignInEngine = SignInEngine(
+    fun engineWith(log: (String) -> Unit = {}): SignInEngine = SignInEngine(
         api = api,
         profile = profile,
         onAccountUpdated = { updated -> accountStore.updateSessionPreservingEnabled(updated) },

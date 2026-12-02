@@ -2,12 +2,16 @@ package cn.raincheck.core
 
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.network.sockets.SocketTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.request
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -31,9 +35,9 @@ internal fun createHttpClient(): HttpClient = createPlatformHttpClient {
     expectSuccess = false
     followRedirects = true
     install(HttpTimeout) {
-        requestTimeoutMillis = 25_000
+        requestTimeoutMillis = RainCheckApi.DEFAULT_TIMEOUT_MS
         connectTimeoutMillis = 8_000
-        socketTimeoutMillis = 25_000
+        socketTimeoutMillis = RainCheckApi.DEFAULT_TIMEOUT_MS
     }
 }
 
@@ -58,16 +62,25 @@ data class AuthUpdate(
     )
 }
 
+internal data class ExtractedResponseAuth(
+    val bearer: String?,
+    val sessionId: String?,
+    val csrfToken: String?,
+    val responseCookies: Map<String, String>,
+)
+
 /**
  * 雨课堂 HTTP 客户端。
  *
- * 只做三件事：拼 URL、拼 Header（含双载体鉴权）、把响应归一成 [ApiResult]。
- * 业务语义全部交给 [SignInEngine] / [LoginService]，方便单测替换 engine。
+ * 只做三件事：拼 URL、拼 Header（含双载体鉴权）、把响应归一成 [ApiResult]（并支持 [fetchMe] 账号验证）。
+ * 业务语义全部交给 [SignInEngine] / [LoginService] / [PhoneLoginClient]，方便单测替换 engine。
  */
 class RainCheckApi(
-    private val profile: ProtocolProfile,
+    val profile: ProtocolProfile,
     private val client: HttpClient = createHttpClient(),
 ) {
+    internal val httpClient: HttpClient get() = client
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -77,6 +90,70 @@ class RainCheckApi(
     fun close() = client.close()
 
     // ---------------------------------------------------------------- 业务入口
+
+    /**
+     * 校验账号会话并拉取用户基本信息（`me` 接口）。
+     * 当账号同时持有短期 `bearer`（如课堂 `set-auth`）与长期 `sessionId` 且首次鉴权失败时，
+     * 自动回退为纯 Cookie 重试一次；若回退成功则清空已过期的旧 `bearer`。
+     * 仅在标签为空或占位名（[Account.isPlaceholderLabel]）时自动升级为服务端真实姓名，绝不覆盖用户自定义标签。
+     */
+    suspend fun fetchMe(account: Account): VerifiedProfile {
+        val initialResult = call(account, "me")
+        if (initialResult.isCancelled) {
+            throw CancellationException("fetchMe cancelled")
+        }
+
+        val hasBearer = !account.bearer.isNullOrBlank()
+        val hasSession = !account.sessionId.isNullOrBlank()
+
+        var activeAccount = account
+        var finalResult = initialResult
+
+        if (!initialResult.ok && hasBearer && hasSession && isAuthFailure(initialResult)) {
+            val cookieOnlyAccount = account.copy(bearer = null)
+            val retryResult = call(cookieOnlyAccount, "me")
+            if (retryResult.isCancelled) {
+                throw CancellationException("fetchMe cancelled")
+            }
+            if (retryResult.ok) {
+                activeAccount = cookieOnlyAccount
+            }
+            finalResult = retryResult
+        }
+
+        if (finalResult.httpStatus == -1) {
+            throw ApiException.NetworkError(finalResult.body)
+        }
+        if (!finalResult.ok) {
+            val msg = finalResult.message?.takeIf { it.isNotBlank() }
+                ?: "验证账号失败（${finalResult.diagnosticSummary}）"
+            if (isAuthFailure(finalResult)) {
+                throw ApiException.AuthFailed(msg)
+            }
+            throw ApiException.InvalidResponse(msg)
+        }
+
+        val data = finalResult.data()
+        val name = data?.firstNonBlankString("name", "userName", "nickname", "username")
+        val userId = data?.firstNonBlankString("id", "userId", "user_id")
+
+        val baseRefreshed = finalResult.auth?.applyTo(activeAccount, markOk = true) ?: activeAccount
+        val refreshed = baseRefreshed.copy(
+            lastOkAt = nowMillis(),
+            userId = userId ?: baseRefreshed.userId,
+            label = if (name != null && Account.isPlaceholderLabel(baseRefreshed.label)) {
+                name
+            } else {
+                baseRefreshed.label
+            },
+        )
+
+        return VerifiedProfile(
+            userId = userId,
+            name = name,
+            refreshedAccount = refreshed,
+        )
+    }
 
     suspend fun call(
         account: Account,
@@ -106,6 +183,7 @@ class RainCheckApi(
             body = body,
             referer = referer,
             extraHeaders = mergedHeaders,
+            alignRefererToTargetOrigin = false,
         )
     }
 
@@ -116,7 +194,16 @@ class RainCheckApi(
         body: JsonObject? = null,
         referer: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
-    ): ApiResult = execute(account, method, url, body, referer, extraHeaders)
+        alignRefererToTargetOrigin: Boolean = false,
+    ): ApiResult = execute(
+        account = account,
+        method = method,
+        url = url,
+        body = body,
+        referer = referer,
+        extraHeaders = extraHeaders,
+        alignRefererToTargetOrigin = alignRefererToTargetOrigin,
+    )
 
     // ---------------------------------------------------------------- 内部实现
 
@@ -150,17 +237,13 @@ class RainCheckApi(
         body: JsonObject?,
         referer: String?,
         extraHeaders: Map<String, String>,
+        alignRefererToTargetOrigin: Boolean,
     ): ApiResult {
+        val normalizedMethod = method.uppercase()
         val started = nowMillis()
-        val scheme = QrParser.extractScheme(url)
+        val origin = extractOrigin(url)
         val rawHostPort = QrParser.extractHost(url)
-        val normalizedHostPort = when {
-            scheme == "https" && rawHostPort?.endsWith(":443") == true -> rawHostPort.removeSuffix(":443")
-            scheme == "http" && rawHostPort?.endsWith(":80") == true -> rawHostPort.removeSuffix(":80")
-            else -> rawHostPort
-        }
-        val origin = if (scheme != null && normalizedHostPort != null) "$scheme://$normalizedHostPort" else null
-        val host = normalizedHostPort?.let { hp ->
+        val host = rawHostPort?.let { hp ->
             if (hp.startsWith("[")) hp.substringBefore(']') + "]" else hp.substringBefore(':')
         }?.lowercase()
         val isXuetangX = host == "xuetangx.com" || host?.endsWith(".xuetangx.com") == true
@@ -168,7 +251,8 @@ class RainCheckApi(
 
         val response: HttpResponse = try {
             client.request(url) {
-                this.method = HttpMethod.parse(method.uppercase())
+                this.method = HttpMethod.parse(normalizedMethod)
+                setUniqueHeader(HttpHeaders.CacheControl, "no-cache")
                 profile.userAgent.takeIf { it.isNotBlank() }?.let { setUniqueHeader(HttpHeaders.UserAgent, it) }
                 // 默认采用官方 Web 端请求头，避免旧 Electron desktop-v / X-Client: desktop / Origin: file:// 导致 Web sessionid 401
                 setUniqueHeader("xtbz", defaultXtbz)
@@ -208,8 +292,23 @@ class RainCheckApi(
                     }
                 }
                 if (account != null) applyAuth(this, account)
-                referer?.takeIf { it.isNotBlank() }?.let { setUniqueHeader(HttpHeaders.Referrer, it) }
+                // 若为直接二维码 URL 请求（QR_URL_POST / QR_URL_GET），确保 Origin 与 Referer 严格来自目标 URL 同源
+                if (!referer.isNullOrBlank()) {
+                    val refOrigin = extractOrigin(referer)
+                    if (alignRefererToTargetOrigin &&
+                        origin != null &&
+                        refOrigin != null &&
+                        !refOrigin.equals(origin, ignoreCase = true)
+                    ) {
+                        setUniqueHeader(HttpHeaders.Referrer, "$origin/v2/web/index")
+                    } else {
+                        setUniqueHeader(HttpHeaders.Referrer, referer)
+                    }
+                } else if (alignRefererToTargetOrigin && origin != null) {
+                    setUniqueHeader(HttpHeaders.Referrer, "$origin/v2/web/index")
+                }
                 var isAppClientOverride = false
+                var isMiniProgramClientOverride = false
                 extraHeaders.forEach { (k, v) ->
                     if (body != null && k.equals(HttpHeaders.ContentType, ignoreCase = true)) return@forEach
                     if (k.equals("desktop-v", ignoreCase = true)) return@forEach
@@ -222,6 +321,7 @@ class RainCheckApi(
                                 trimmed
                             }
                             isAppClientOverride = normalizedClient.equals("app", ignoreCase = true)
+                            isMiniProgramClientOverride = normalizedClient.equals("miniprogram", ignoreCase = true)
                             headers.remove("X-Client")
                             headers.remove("x-client")
                             setUniqueHeader(k, normalizedClient)
@@ -232,8 +332,10 @@ class RainCheckApi(
                         else -> setUniqueHeader(k, v)
                     }
                 }
-                if (isAppClientOverride && account != null) {
+                if ((isAppClientOverride || isMiniProgramClientOverride) && account != null) {
                     account.userId?.trim()?.takeIf { it.isNotEmpty() }?.let { setUniqueHeader("X-UID", it) }
+                }
+                if (isAppClientOverride && account != null) {
                     // IPA 1.3.6 func #50105 实证：官方 App 在 x-client: app 模式下会同步将 sessionid 写入请求头
                     account.sessionId?.trim()?.takeIf { it.isNotEmpty() }?.let { setUniqueHeader("sessionid", it) }
                 }
@@ -245,11 +347,17 @@ class RainCheckApi(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            val errMsg = t.message ?: t::class.simpleName ?: "network error"
             return ApiResult(
                 httpStatus = -1,
-                body = t.message ?: t::class.simpleName ?: "network error",
-                elapsedMs = nowMillis() - started,
+                body = errMsg,
+                elapsedMs = (nowMillis() - started).coerceAtLeast(0L),
                 ok = false,
+                requestMethod = normalizedMethod,
+                requestUrl = url,
+                rawSnippet = CredentialSanitizer.sanitizeDiagnosticSnippet(errMsg, maxLength = 200),
+                isTimeout = isTimeoutThrowable(t),
+                isCancelled = false,
             )
         }
 
@@ -261,26 +369,49 @@ class RainCheckApi(
             ""
         }
 
+        val httpStatus = response.status.value
+        val finalUrl = runCatching { response.request.url.toString() }.getOrNull()
+        val contentType = response.headers[HttpHeaders.ContentType]
         val parsed = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
-        val codeKeys = (profile.result.allCodeKeys() + listOf("statusCode", "errno")).distinct()
+        val isHtml = (parsed == null) && looksLikeHtml(text, contentType)
+
+        val codeKeys = (profile.result.allCodeKeys() + listOf("error_code", "status_code", "statusCode", "errno")).distinct()
         val code = parsed?.let { obj ->
             codeKeys.firstNotNullOfOrNull { key -> obj[key].asNonNullIntOrNull() }
         }
-        val msgKeys = (profile.result.allMessageKeys() + listOf("err", "info", "reason", "status_msg")).distinct()
+        val msgKeys = (profile.result.allMessageKeys() + listOf("errormsg", "detail", "error", "err", "info", "reason", "status_msg", "statusMsg")).distinct()
+        val nestedMsgKeys = listOf("msg", "message", "errmsg", "errormsg", "detail", "error", "reason")
         val message = parsed?.let { obj ->
-            msgKeys.firstNotNullOfOrNull { key ->
-                obj[key].asNonNullStringOrNull()?.takeIf { it.isNotBlank() }
-            } ?: (obj["data"] as? JsonObject)?.let { dataObj ->
-                msgKeys.firstNotNullOfOrNull { key ->
-                    dataObj[key].asNonNullStringOrNull()?.takeIf { it.isNotBlank() }
+            msgKeys.firstNotNullOfOrNull { key -> obj[key].asStrictNonBlankStringOrNull() }
+                ?: (obj["data"] as? JsonObject)?.let { dataObj ->
+                    nestedMsgKeys.firstNotNullOfOrNull { key -> dataObj[key].asStrictNonBlankStringOrNull() }
                 }
-            } ?: obj["data"].asNonNullStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: obj["data"].asStrictNonBlankStringOrNull()
         }
-        val httpStatus = response.status.value
-        val auth = if (httpStatus in 200..399 || httpStatus == 403) extractAuth(response, account) else null
-        val successFlag = parsed?.get("success").asNonNullBoolOrNull() == true
-        val businessOk = (httpStatus in 200..299) &&
-            (profile.result.isOkCode(code) || (code == null && successFlag))
+        val jsonSuccess = parsed?.get("success").asStrictBoolOrNull()
+
+        val rawSnippet = if (isHtml) {
+            val title = extractHtmlTitle(text)
+            if (title != null) {
+                CredentialSanitizer.sanitizeDiagnosticSnippet("HTML <title>: $title", maxLength = 200)
+            } else {
+                CredentialSanitizer.sanitizeDiagnosticSnippet(text, maxLength = 200)
+            }
+        } else {
+            CredentialSanitizer.sanitizeDiagnosticSnippet(text, maxLength = 200)
+        }
+
+        val extracted = if (httpStatus in 200..399 || httpStatus == 403) {
+            extractRawAuthAndCookies(response)
+        } else {
+            null
+        }
+        val auth = extracted?.let { toAuthUpdate(it, account) }
+        val responseCookies = extracted?.responseCookies.orEmpty()
+
+        val hasExplicitOkCode = profile.result.isOkCode(code)
+        val isSuccessFlagOk = (jsonSuccess == true) && (code == null || hasExplicitOkCode)
+        val businessOk = (httpStatus in 200..299) && (hasExplicitOkCode || isSuccessFlagOk)
 
         return ApiResult(
             httpStatus = httpStatus,
@@ -288,9 +419,16 @@ class RainCheckApi(
             json = parsed,
             code = code,
             message = message,
-            elapsedMs = nowMillis() - started,
+            elapsedMs = (nowMillis() - started).coerceAtLeast(0L),
             auth = auth,
             ok = businessOk,
+            requestMethod = normalizedMethod,
+            requestUrl = url,
+            finalUrl = finalUrl,
+            rawSnippet = rawSnippet,
+            isHtmlBody = isHtml,
+            jsonSuccess = jsonSuccess,
+            responseCookies = responseCookies,
         )
     }
 
@@ -321,55 +459,98 @@ class RainCheckApi(
         }
     }
 
-    private fun extractAuth(response: HttpResponse, account: Account?): AuthUpdate? {
+    internal fun extractRawAuthAndCookies(response: HttpResponse): ExtractedResponseAuth {
         // 按配置顺序取第一个非空响应头（确保 set-auth 优先于 authorization）
         val bearer = profile.auth.tokenResponseHeaders.firstNotNullOfOrNull { name ->
             response.headers.getAll(name)
                 ?.firstOrNull { it.isNotBlank() }
-                ?.let { stripBearerPrefix(it) }
-                ?.takeIf { it.isNotBlank() }
+                ?.let { raw ->
+                    val stripped = stripBearerPrefix(raw)
+                    CredentialSanitizer.cleanBearer(stripped) ?: stripped.takeIf { it.isNotBlank() }
+                }
         }
 
-        var sessionId: String? = null
-        var csrf: String? = null
         val csrfCookieName = profile.auth.effectiveCsrfCookie()
         val sessionCookieNames = profile.auth.acceptedSessionCookies()
+        val responseCookies = linkedMapOf<String, String>()
+        val rejectedCookieNames = mutableSetOf<String>()
+        var sessionId: String? = null
+        var csrf: String? = null
 
-        val setCookies = response.headers.getAll(HttpHeaders.SetCookie).orEmpty()
-        setCookies.forEach { raw ->
-            val segments = raw.split(';')
-            val pair = segments.firstOrNull()?.trim().orEmpty()
-            val idx = pair.indexOf('=')
-            if (idx <= 0) return@forEach
-            val name = pair.substring(0, idx).trim()
-            val value = pair.substring(idx + 1).trim().trim('"')
-            if (value.isEmpty() || value.equals("deleted", ignoreCase = true)) return@forEach
+        val setCookieHeaders = response.headers.getAll(HttpHeaders.SetCookie).orEmpty()
+        setCookieHeaders.forEach { rawHeader ->
+            CredentialSanitizer.splitSetCookieHeader(rawHeader).forEach { entry ->
+                val segments = entry.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+                val pair = segments.firstOrNull().orEmpty()
+                val idx = pair.indexOf('=')
+                if (idx <= 0) return@forEach
+                val name = pair.substring(0, idx).trim()
+                val lowerName = name.lowercase()
+                val value = pair.substring(idx + 1).trim().trim('"')
 
-            // 忽略 Max-Age<=0 或明确过期的清 Cookie 响应头
-            val isDeletion = segments.drop(1).any { attr ->
-                val trimmed = attr.trim()
-                val eq = trimmed.indexOf('=')
-                if (eq <= 0) return@any false
-                val attrName = trimmed.substring(0, eq).trim().lowercase()
-                val attrVal = trimmed.substring(eq + 1).trim()
-                when (attrName) {
-                    "max-age" -> (attrVal.toLongOrNull() ?: 1L) <= 0L
-                    "expires" -> attrVal.contains("1970") || attrVal.contains("1969")
-                    else -> false
+                // 忽略 Max-Age<=0 或明确过期的清 Cookie 响应头
+                val isDeletion = segments.drop(1).any { attr ->
+                    val eq = attr.indexOf('=')
+                    if (eq <= 0) return@any false
+                    val attrName = attr.substring(0, eq).trim().lowercase()
+                    val attrVal = attr.substring(eq + 1).trim().trim('"')
+                    when (attrName) {
+                        "max-age" -> (attrVal.toLongOrNull() ?: 1L) <= 0L
+                        "expires" -> attrVal.contains("1970") || attrVal.contains("1969")
+                        else -> false
+                    }
                 }
-            }
-            if (isDeletion) return@forEach
+                if (isDeletion || value.isEmpty() || value.equals("deleted", ignoreCase = true)) {
+                    rejectedCookieNames.add(lowerName)
+                    return@forEach
+                }
 
-            when {
-                name.equals(csrfCookieName, ignoreCase = true) -> csrf = value
-                sessionCookieNames.any { it.equals(name, ignoreCase = true) } -> sessionId = value
+                rejectedCookieNames.remove(lowerName)
+                responseCookies[name] = value
+
+                when {
+                    name.equals(csrfCookieName, ignoreCase = true) -> csrf = value
+                    sessionCookieNames.any { it.equals(name, ignoreCase = true) } -> sessionId = value
+                }
             }
         }
 
+        // 兜底兼容逗号或分号拼接多条 Cookie 的 Set-Cookie 响应头（绝不误切 expires 日期中的逗号）
+        if (setCookieHeaders.isNotEmpty()) {
+            val combined = setCookieHeaders.joinToString("\n")
+            if (sessionId == null) {
+                for (candidate in sessionCookieNames) {
+                    if (candidate.lowercase() in rejectedCookieNames) continue
+                    val cleaned = CredentialSanitizer.cleanCookieValue(combined, key = candidate, allowBareValue = false)
+                    if (cleaned != null) {
+                        sessionId = cleaned
+                        responseCookies[candidate] = cleaned
+                        break
+                    }
+                }
+            }
+            if (csrf == null && csrfCookieName.lowercase() !in rejectedCookieNames) {
+                val cleaned = CredentialSanitizer.cleanCookieValue(combined, key = csrfCookieName, allowBareValue = false)
+                if (cleaned != null) {
+                    csrf = cleaned
+                    responseCookies[csrfCookieName] = cleaned
+                }
+            }
+        }
+
+        return ExtractedResponseAuth(
+            bearer = bearer,
+            sessionId = sessionId,
+            csrfToken = csrf,
+            responseCookies = responseCookies,
+        )
+    }
+
+    private fun toAuthUpdate(extracted: ExtractedResponseAuth, account: Account?): AuthUpdate? {
         // 只在确实产生非空变更时返回，避免无意义地反复写存储
-        val effectiveBearer = bearer?.takeIf { it != account?.bearer }
-        val effectiveSession = sessionId?.takeIf { it != account?.sessionId }
-        val effectiveCsrf = csrf?.takeIf { it != account?.csrfToken }
+        val effectiveBearer = extracted.bearer?.takeIf { it != account?.bearer }
+        val effectiveSession = extracted.sessionId?.takeIf { it != account?.sessionId }
+        val effectiveCsrf = extracted.csrfToken?.takeIf { it != account?.csrfToken }
         return if (effectiveBearer != null || effectiveSession != null || effectiveCsrf != null) {
             AuthUpdate(effectiveBearer, effectiveSession, effectiveCsrf)
         } else {
@@ -388,5 +569,72 @@ class RainCheckApi(
             return trimmed.substring(trimmedPrefix.length + 1).trim()
         }
         return trimmed
+    }
+
+    private fun isAuthFailure(result: ApiResult): Boolean {
+        if (result.httpStatus == 401 || result.httpStatus == 403) return true
+        if (result.code == 401) return true
+        if (result.code == 50000 && result.httpStatus !in 500..599) return true
+        val trimmedMessage = result.message?.trim().orEmpty()
+        val text = when {
+            trimmedMessage.isNotEmpty() -> trimmedMessage
+            result.isHtmlBody -> extractHtmlTitle(result.body).orEmpty()
+            else -> result.body
+        }
+        if (text.isBlank()) return false
+        return profile.result.authKeywords.any { kw -> kw.isNotBlank() && text.contains(kw, ignoreCase = true) }
+    }
+
+    companion object {
+        const val DEFAULT_TIMEOUT_MS: Long = 25_000L
+
+        private val htmlTitleRegex = Regex("""<title\b[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
+
+        fun looksLikeHtml(text: String, contentType: String? = null): Boolean {
+            val ct = contentType?.lowercase()
+            if (ct != null && (ct.contains("text/html") || ct.contains("application/xhtml"))) {
+                return true
+            }
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) return false
+            val lowerPrefix = trimmed.take(256).lowercase()
+            return lowerPrefix.startsWith("<!doctype html") ||
+                lowerPrefix.startsWith("<html") ||
+                lowerPrefix.startsWith("<head") ||
+                lowerPrefix.startsWith("<body") ||
+                lowerPrefix.contains("<html") ||
+                lowerPrefix.contains("<!doctype html")
+        }
+
+        fun extractHtmlTitle(html: String): String? {
+            val match = htmlTitleRegex.find(html) ?: return null
+            val rawTitle = match.groupValues.getOrNull(1).orEmpty()
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&nbsp;", " ")
+            return CredentialSanitizer.sanitizeDiagnosticSnippet(rawTitle, maxLength = 80)
+        }
+
+        internal fun extractOrigin(url: String): String? {
+            val scheme = QrParser.extractScheme(url) ?: return null
+            val rawHostPort = QrParser.extractHost(url) ?: return null
+            val normalizedHostPort = when {
+                scheme == "https" && rawHostPort.endsWith(":443") -> rawHostPort.removeSuffix(":443")
+                scheme == "http" && rawHostPort.endsWith(":80") -> rawHostPort.removeSuffix(":80")
+                else -> rawHostPort
+            }
+            return "$scheme://$normalizedHostPort"
+        }
+
+        internal fun isTimeoutThrowable(t: Throwable): Boolean {
+            if (t is HttpRequestTimeoutException || t is ConnectTimeoutException || t is SocketTimeoutException) {
+                return true
+            }
+            val msg = t.message.orEmpty()
+            return msg.contains("timeout", ignoreCase = true) || msg.contains("timed out", ignoreCase = true)
+        }
     }
 }

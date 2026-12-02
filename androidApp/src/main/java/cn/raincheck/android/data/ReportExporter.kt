@@ -3,112 +3,166 @@ package cn.raincheck.android.data
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
-import cn.raincheck.core.SignBatchReport
+import cn.raincheck.core.CheckInHistoryEntry
+import cn.raincheck.core.CredentialSanitizer
+import cn.raincheck.core.ExportReport
+import cn.raincheck.core.HistoryEntryExportReport
+import cn.raincheck.core.HistoryExportReport
+import cn.raincheck.core.SignResult
+import cn.raincheck.core.formatIso8601Utc
+import cn.raincheck.core.nowMillis
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.addJsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonArray
-import kotlinx.serialization.json.putJsonObject
 import java.io.File
-import java.security.SecureRandom
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.io.FileOutputStream
 
 /**
- * 脱敏安全报告导出器。
+ * 脱敏安全报告导出器（与 iOS 3 套 JSON 导出格式 100% 对齐）。
+ *
+ * 支持：
+ * 1. 当前批次脱敏导出：[ExportReport] -> `raincheck-report-<ms>.json`
+ * 2. 单条历史脱敏导出：[HistoryEntryExportReport] -> `raincheck-history-<createdAtMs>-<safeIdPrefix8>.json`
+ * 3. 全量历史脱敏导出：[HistoryExportReport] -> `raincheck-history-all-<ms>.json`
  *
  * 安全约束：
  * - 严格写入内部 `cacheDir/reports/`，绝不落盘到外部公共存储；
- * - 文件名精确到毫秒并附随机后缀，杜绝连点覆写冲突；
- * - 绝不序列化账号凭据（Bearer / sessionid / csrftoken），并对文本内潜在凭据模式执行正则脱敏与长度截断；
- * - 通过 `FileProvider` 临时授权 URI 调用系统分享，用完自动清理旧缓存文件。
+ * - 强制剥离 `refreshedAccount` 并将所有消息、URL、片段经 [CredentialSanitizer] 脱敏；
+ * - 每次导出后自动清理旧缓存文件（最多保留 [MAX_CACHED_REPORTS] = 20 份）；
+ * - 通过 `FileProvider` 临时授权 URI 调用系统分享面板。
  */
 object ReportExporter {
 
-    private val json = Json { prettyPrint = true }
-    private val random = SecureRandom()
+    const val REPORTS_SUBDIR = "reports"
+    const val MAX_CACHED_REPORTS = 20
 
-    private const val REPORTS_SUBDIR = "reports"
-    private const val MAX_BODY_CHARS = 1500
-    private const val MAX_CACHED_REPORTS = 20
-
-    private val bearerRegex = Regex("""(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}""")
-    private val cookieSecretRegex = Regex("""(?i)\b(sessionid|csrftoken|set-auth|authorization)\s*[:=]\s*[^\s;,"'}]+""")
-
-    fun export(context: Context, report: SignBatchReport): File {
-        val root = buildJsonObject {
-            put("app", "RainCheck Android")
-            put("sanitized", true)
-            put("exportedAt", System.currentTimeMillis())
-            put("startedAt", report.startedAt)
-            put("finishedAt", report.finishedAt)
-            put("elapsedMs", report.elapsedMs)
-            put("successCount", report.successCount)
-            put("dryRunCount", report.dryRunCount)
-            put("failedCount", report.failedCount)
-
-            putJsonObject("ticket") {
-                put("raw", sanitizeText(report.ticket.raw, 600))
-                put("kind", report.ticket.kind.name)
-                put("summary", sanitizeText(report.ticket.summary(), 240))
-                put("url", report.ticket.url?.let { sanitizeText(it, 600) })
-                put("host", report.ticket.host)
-                put("lessonId", report.ticket.lessonId)
-                put("classroomId", report.ticket.classroomId)
-                put("checkinId", report.ticket.checkinId)
-                putJsonObject("params") {
-                    report.ticket.params.forEach { (key, value) ->
-                        put(key, sanitizeText(value, 240))
-                    }
-                }
-            }
-
-            putJsonArray("results") {
-                report.results.forEach { result ->
-                    addJsonObject {
-                        put("accountId", result.accountId)
-                        put("label", result.label)
-                        put("state", result.state.name)
-                        put("ok", result.ok)
-                        put("message", sanitizeText(result.message, 400))
-                        put("strategy", result.strategy)
-                        put("lessonId", result.lessonId)
-                        putJsonArray("attempts") {
-                            result.attempts.forEach { attempt ->
-                                addJsonObject {
-                                    put("strategy", attempt.strategy)
-                                    put("httpStatus", attempt.httpStatus)
-                                    put("code", attempt.code)
-                                    put("message", attempt.message?.let { sanitizeText(it, 400) })
-                                    put("ok", attempt.ok)
-                                    put("requestLine", sanitizeText(attempt.requestLine, 500))
-                                    put("requestBody", attempt.requestBody?.let { sanitizeText(it, MAX_BODY_CHARS) })
-                                    put("responseBody", attempt.responseBody?.let { sanitizeText(it, MAX_BODY_CHARS) })
-                                    put("elapsedMs", attempt.elapsedMs)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        val text = json.encodeToString(JsonElement.serializer(), root)
-        val dir = File(context.applicationContext.cacheDir, REPORTS_SUBDIR)
-        if (!dir.exists() && !dir.mkdirs()) {
-            throw IllegalStateException("无法创建报告缓存目录：${dir.absolutePath}")
-        }
-        pruneOldReports(dir)
-
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
-        val suffix = "%04x".format(Locale.US, random.nextInt(0x10000))
-        val file = File(dir, "raincheck-report-$stamp-$suffix.json")
-        file.writeText(text, Charsets.UTF_8)
-        return file
+    private val json = Json {
+        prettyPrint = true
+        encodeDefaults = true
+        explicitNulls = false
     }
+
+    // ------------------------------------------------------------------ 纯 JVM JSON 序列化
+
+    fun encodeCurrentBatchReport(
+        ticketSummary: String?,
+        dryRun: Boolean,
+        results: List<SignResult>,
+        exportedAtMs: Long = nowMillis(),
+    ): String {
+        val safeSummary = ticketSummary?.let { raw ->
+            val urlSafe = if (raw.contains("://")) {
+                CredentialSanitizer.sanitizeDiagnosticURL(raw)
+            } else {
+                raw
+            }
+            CredentialSanitizer.sanitizeDiagnosticSnippet(urlSafe, maxLength = 240)
+        }
+        val report = ExportReport(
+            exportedAt = formatIso8601Utc(exportedAtMs),
+            ticketSummary = safeSummary,
+            dryRun = dryRun,
+            results = results.map { it.withoutCredentials() },
+        )
+        return json.encodeToString(ExportReport.serializer(), report)
+    }
+
+    fun encodeHistoryEntryReport(
+        entry: CheckInHistoryEntry,
+        exportedAtMs: Long = nowMillis(),
+    ): String {
+        val report = HistoryEntryExportReport(
+            exportedAt = formatIso8601Utc(exportedAtMs),
+            entry = entry,
+        )
+        return json.encodeToString(HistoryEntryExportReport.serializer(), report)
+    }
+
+    fun encodeAllHistoryReport(
+        entries: List<CheckInHistoryEntry>,
+        exportedAtMs: Long = nowMillis(),
+    ): String {
+        val report = HistoryExportReport(
+            exportedAt = formatIso8601Utc(exportedAtMs),
+            totalEntries = entries.size,
+            entries = entries,
+        )
+        return json.encodeToString(HistoryExportReport.serializer(), report)
+    }
+
+    // ------------------------------------------------------------------ 目录落盘（JVM 可直接单测）
+
+    fun exportCurrentBatchToDir(
+        reportsDir: File,
+        ticketSummary: String?,
+        dryRun: Boolean,
+        results: List<SignResult>,
+        exportedAtMs: Long = nowMillis(),
+    ): File {
+        val text = encodeCurrentBatchReport(
+            ticketSummary = ticketSummary,
+            dryRun = dryRun,
+            results = results,
+            exportedAtMs = exportedAtMs,
+        )
+        val filename = "raincheck-report-$exportedAtMs.json"
+        return writeReportFile(reportsDir, filename, text)
+    }
+
+    fun exportHistoryEntryToDir(
+        reportsDir: File,
+        entry: CheckInHistoryEntry,
+        exportedAtMs: Long = nowMillis(),
+    ): File {
+        val text = encodeHistoryEntryReport(entry = entry, exportedAtMs = exportedAtMs)
+        val filteredId = entry.id.filter { ch ->
+            ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '-'
+        }.take(8)
+        val safeIdPrefix = filteredId.ifEmpty { "entry" }
+        val filename = "raincheck-history-${entry.createdAtMs}-$safeIdPrefix.json"
+        return writeReportFile(reportsDir, filename, text)
+    }
+
+    fun exportAllHistoryToDir(
+        reportsDir: File,
+        entries: List<CheckInHistoryEntry>,
+        exportedAtMs: Long = nowMillis(),
+    ): File {
+        val text = encodeAllHistoryReport(entries = entries, exportedAtMs = exportedAtMs)
+        val filename = "raincheck-history-all-$exportedAtMs.json"
+        return writeReportFile(reportsDir, filename, text)
+    }
+
+    // ------------------------------------------------------------------ Android Context 便捷入口
+
+    fun reportsDir(context: Context): File =
+        File(context.applicationContext.cacheDir, REPORTS_SUBDIR)
+
+    fun exportCurrentBatch(
+        context: Context,
+        ticketSummary: String?,
+        dryRun: Boolean,
+        results: List<SignResult>,
+    ): File = exportCurrentBatchToDir(
+        reportsDir = reportsDir(context),
+        ticketSummary = ticketSummary,
+        dryRun = dryRun,
+        results = results,
+    )
+
+    fun exportHistoryEntry(
+        context: Context,
+        entry: CheckInHistoryEntry,
+    ): File = exportHistoryEntryToDir(
+        reportsDir = reportsDir(context),
+        entry = entry,
+    )
+
+    fun exportAllHistory(
+        context: Context,
+        entries: List<CheckInHistoryEntry>,
+    ): File = exportAllHistoryToDir(
+        reportsDir = reportsDir(context),
+        entries = entries,
+    )
 
     fun createShareIntent(context: Context, file: File): Intent {
         val uri = FileProvider.getUriForFile(
@@ -125,23 +179,41 @@ object ReportExporter {
         return Intent.createChooser(sendIntent, "分享脱敏签到报告")
     }
 
-    fun sanitizeText(input: String, maxChars: Int = MAX_BODY_CHARS): String {
-        var cleaned = bearerRegex.replace(input, "Bearer [REDACTED]")
-        cleaned = cookieSecretRegex.replace(cleaned) { match ->
-            "${match.groupValues[1]}=[REDACTED]"
-        }
-        return if (cleaned.length > maxChars) {
-            cleaned.take(maxChars) + "…[truncated ${cleaned.length - maxChars} chars]"
-        } else {
-            cleaned
-        }
+    fun pruneOldReports(
+        dir: File,
+        maxReports: Int = MAX_CACHED_REPORTS,
+        keepFile: File? = null,
+    ) {
+        val cap = maxOf(1, maxReports)
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
+        if (files.size <= cap) return
+        val keepPath = keepFile?.absolutePath
+        val others = files
+            .filter { it.absolutePath != keepPath }
+            .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+        val allowedOthers = if (keepPath != null && files.any { it.absolutePath == keepPath }) cap - 1 else cap
+        others.drop(maxOf(0, allowedOthers)).forEach { runCatching { it.delete() } }
     }
 
-    private fun pruneOldReports(dir: File) {
-        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
-        if (files.size < MAX_CACHED_REPORTS) return
-        files.sortedByDescending { it.lastModified() }
-            .drop(MAX_CACHED_REPORTS - 1)
-            .forEach { runCatching { it.delete() } }
+    private fun writeReportFile(reportsDir: File, filename: String, content: String): File {
+        if (!reportsDir.exists() && !reportsDir.mkdirs()) {
+            throw IllegalStateException("无法创建报告缓存目录：${reportsDir.absolutePath}")
+        }
+        val target = File(reportsDir, filename)
+        val tmpFile = File(reportsDir, "$filename.tmp")
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(content.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmpFile.renameTo(target)) {
+            if (target.exists()) target.delete()
+            if (!tmpFile.renameTo(target)) {
+                tmpFile.copyTo(target, overwrite = true)
+                tmpFile.delete()
+            }
+        }
+        pruneOldReports(reportsDir, MAX_CACHED_REPORTS, keepFile = target)
+        return target
     }
 }

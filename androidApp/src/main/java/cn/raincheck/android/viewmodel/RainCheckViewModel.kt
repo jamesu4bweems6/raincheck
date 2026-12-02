@@ -1,37 +1,39 @@
 package cn.raincheck.android.viewmodel
 
-import android.app.Application
-import android.content.Context
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import cn.raincheck.android.RainCheckApp
+import cn.raincheck.android.data.AccountStoring
 import cn.raincheck.android.data.ReportExporter
 import cn.raincheck.core.Account
+import cn.raincheck.core.CheckInHistoryEntry
+import cn.raincheck.core.CheckInHistoryStoring
+import cn.raincheck.core.CredentialSanitizer
 import cn.raincheck.core.Edition
+import cn.raincheck.core.PhoneLoginClient
+import cn.raincheck.core.ProtocolProfile
 import cn.raincheck.core.QrParser
 import cn.raincheck.core.QrTicket
-import cn.raincheck.core.SignBatchReport
+import cn.raincheck.core.RainCheckApi
+import cn.raincheck.core.ScannerOverlayNotification
 import cn.raincheck.core.SignInEngine
 import cn.raincheck.core.SignOptions
 import cn.raincheck.core.SignResult
-import cn.raincheck.core.SignState
 import cn.raincheck.core.TicketKind
 import cn.raincheck.core.nowMillis
 import cn.raincheck.core.randomId
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
@@ -42,636 +44,1434 @@ enum class NavTab(val key: String) {
     RESULTS("results"),
 }
 
-enum class ResultFilter {
-    ALL,
-    SUCCESS,
-    ALREADY,
-    DRY_RUN,
-    AUTH_REQUIRED,
-    TICKET_EXPIRED,
-    NO_CONTEXT,
-    FAILED,
-    ERROR,
-}
-
-data class SignUiSettings(
-    val concurrency: Int = 4,
-    val staggerMs: Long = 60L,
-    val maxAttemptsPerStrategy: Int = 3,
-    val stopWhenTicketExpired: Boolean = true,
-    val dryRun: Boolean = false,
-    val onlyEnabled: Boolean = true,
-)
-
-data class UiNotice(
-    val id: Long,
-    val message: String,
-    val isError: Boolean = false,
-)
-
 data class RainCheckUiState(
     val selectedTab: NavTab = NavTab.SIGN,
     val accounts: List<Account> = emptyList(),
-    val storageError: String? = null,
-    val usedFallbackProfile: Boolean = false,
-    val rawQrInput: String = "",
-    val ticket: QrTicket? = null,
-    val ticketParsedAtMillis: Long? = null,
-    val ticketDomainWarning: String? = null,
-    val settings: SignUiSettings = SignUiSettings(),
-    /** 非空时表示用户手动勾选了本次签到目标账号集合，绝不修改账号本身的 enabled 状态。 */
-    val customSelectedAccountIds: Set<String>? = null,
-    val isSigning: Boolean = false,
-    val isRetrying: Boolean = false,
-    val liveLogs: List<String> = emptyList(),
-    val report: SignBatchReport? = null,
-    val resultFilter: ResultFilter = ResultFilter.ALL,
-    /** 按 accountId 记住报文展开态，列表刷新/重试时不丢失。 */
-    val expandedAccountIds: Set<String> = emptySet(),
+    val selectedAccountIds: Set<String> = emptySet(),
+    val dryRun: Boolean = false,
+    val concurrency: Int = 4,
+    val staggerMs: Long = 60L,
+    val retryCount: Int = 2,
+    val currentTicket: QrTicket? = null,
+    val lastBatchTicket: QrTicket? = null,
+    val lastBatchWasDryRun: Boolean = false,
+    val results: List<SignResult> = emptyList(),
+    val history: List<CheckInHistoryEntry> = emptyList(),
+    val isCheckingIn: Boolean = false,
+    val checkInCompletedCount: Int = 0,
+    val checkInTotalCount: Int = 0,
+    val activeBatchSkippedCount: Int = 0,
     val verifyingAccountIds: Set<String> = emptySet(),
     val showScanner: Boolean = false,
-    val showAddAccountSheet: Boolean = false,
-    val showQrLoginSheet: Boolean = false,
+    val isScannerSessionActive: Boolean = false,
+    val scannerSessionSucceededAccountIds: Set<String> = emptySet(),
+    val scannerSessionTargetAccountIds: Set<String> = emptySet(),
+    val scannerOverlayNotification: ScannerOverlayNotification? = null,
+    val pendingOpenPasteAfterScanner: Boolean = false,
+    val toastMessage: String? = null,
+    val toastIsError: Boolean = false,
+    val toastId: Long = 0L,
     val pendingShareFile: File? = null,
-    val notice: UiNotice? = null,
+    val usedFallbackProfile: Boolean = false,
+    val storageError: String? = null,
 ) {
-    /** 计算本次将参与签到的目标账号（绝不修改持久化 enabled 字段）。 */
-    fun effectiveTargetAccounts(): List<Account> {
-        val custom = customSelectedAccountIds
-        return when {
-            custom != null -> accounts.filter { it.id in custom }
-            settings.onlyEnabled -> accounts.filter { it.enabled }
-            else -> accounts
+    val enabledAccounts: List<Account>
+        get() = accounts.filter { it.enabled }
+
+    val selectedEnabledAccounts: List<Account>
+        get() = accounts.filter { it.enabled && it.id in selectedAccountIds }
+
+    val canStartCheckIn: Boolean
+        get() {
+            val ticket = currentTicket ?: return false
+            if (ticket.kind == TicketKind.LOGIN) return false
+            return selectedEnabledAccounts.isNotEmpty() && !isCheckingIn
         }
-    }
+
+    val scannerSessionTotalCount: Int
+        get() = selectedEnabledAccounts.size
+
+    val scannerSessionSucceededCount: Int
+        get() = selectedEnabledAccounts.count { it.id in scannerSessionSucceededAccountIds }
+
+    val scannerSessionRemainingAccounts: List<Account>
+        get() = selectedEnabledAccounts.filter { it.id !in scannerSessionSucceededAccountIds }
+
+    val scannerSessionRemainingCount: Int
+        get() = scannerSessionRemainingAccounts.size
+
+    val scannerSessionSucceededLabels: List<String>
+        get() = selectedEnabledAccounts
+            .filter { it.id in scannerSessionSucceededAccountIds }
+            .map { it.label }
+
+    val allScannerSessionAccountsSucceeded: Boolean
+        get() = scannerSessionTotalCount > 0 && scannerSessionRemainingCount == 0
 }
 
 /**
- * 全局统一状态层：基于 [AndroidViewModel] + [StateFlow] + [viewModelScope]。
+ * 全局统一应用状态机（与 iOS `AppStore.swift` 100% 行为对齐）。
  *
- * 配置变更（深浅色切换、旋转、字体缩放）与切后台期间协程稳定执行，
- * 不再依赖 Fragment 生命周期与 `FragmentTransaction.commit()`，彻底消除切页不刷新与后台闪退。
+ * 支持纯依赖注入构造，可在 JVM 单元测试中直接配合 [cn.raincheck.android.data.InMemoryAccountStore]、
+ * [cn.raincheck.core.InMemoryCheckInHistoryStore] 与 Ktor `MockEngine` 验证全部核心状态机与安全不变量。
  */
-class RainCheckViewModel(application: Application) : AndroidViewModel(application) {
+class RainCheckViewModel(
+    val profile: ProtocolProfile,
+    private val accountStore: AccountStoring,
+    private val historyStore: CheckInHistoryStoring,
+    private val api: RainCheckApi,
+    val phoneLoginClient: PhoneLoginClient = PhoneLoginClient(api),
+    private val engineFactory: (onAccountUpdated: (Account) -> Unit) -> SignInEngine = { onUpdated ->
+        SignInEngine(api = api, profile = profile, onAccountUpdated = onUpdated)
+    },
+    private val reportsDirProvider: () -> File = {
+        File(System.getProperty("java.io.tmpdir") ?: ".", "raincheck-reports")
+    },
+    usedFallbackProfile: Boolean = false,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : ViewModel() {
 
-    private val app: RainCheckApp = application as RainCheckApp
-    private val prefs = application.getSharedPreferences(PREF_SETTINGS, Context.MODE_PRIVATE)
-    private val noticeSeq = AtomicLong(0L)
+    /** 供 `viewModel<RainCheckViewModel>()` 默认自动实例化（从 [RainCheckApp] 获取进程级单例）。 */
+    constructor() : this(app = RainCheckApp.get())
 
-    private val _uiState = MutableStateFlow(
-        RainCheckUiState(
-            accounts = app.accountStore.accountsFlow.value,
-            storageError = app.accountStore.storageError.value,
-            usedFallbackProfile = app.usedFallbackProfile,
-            settings = loadSettings(),
-        ),
+    /** 显式从 [RainCheckApp] 构造。 */
+    constructor(app: RainCheckApp) : this(
+        profile = app.profile,
+        accountStore = app.accountStore,
+        historyStore = app.historyStore,
+        api = app.api,
+        phoneLoginClient = app.phoneLoginClient,
+        reportsDirProvider = { ReportExporter.reportsDir(app) },
+        usedFallbackProfile = app.usedFallbackProfile,
     )
-    val uiState: StateFlow<RainCheckUiState> = _uiState.asStateFlow()
+
+    private val runStateLock = Any()
+    private val toastSeq = AtomicLong(0L)
+
+    private var checkInJob: Job? = null
+    private var toastJob: Job? = null
+
+    private var activeCheckInRunId: String? = null
+    private var activeScannerSessionId: String? = null
+    private var activeRunScannerSessionId: String? = null
+    private var activeRunTicket: QrTicket? = null
+    private var activeRunDryRun: Boolean = false
+    private val activeRunPartialResults = mutableListOf<SignResult>()
+
+    private val _uiState: MutableStateFlow<RainCheckUiState>
+    val uiState: StateFlow<RainCheckUiState>
 
     val editions: List<Edition>
-        get() = app.profile.editions.ifEmpty { Edition.presets }
+        get() = profile.editions.ifEmpty { Edition.presets }
 
     val defaultEdition: Edition
-        get() = editions.firstOrNull { it.id == app.profile.defaultEdition }
-            ?: editions.firstOrNull()
-            ?: Edition.WWW
-
-    private var signJob: Job? = null
-    private var retryJob: Job? = null
+        get() = profile.defaultEditionSpec()
 
     init {
+        val initialAccounts = accountStore.load()
+        val initialHistory = historyStore.load().take(MAX_HISTORY_ENTRIES)
+        _uiState = MutableStateFlow(
+            RainCheckUiState(
+                accounts = initialAccounts,
+                selectedAccountIds = initialAccounts.filter { it.enabled }.mapTo(LinkedHashSet()) { it.id },
+                history = initialHistory,
+                usedFallbackProfile = usedFallbackProfile,
+                storageError = accountStore.storageError.value,
+            ),
+        )
+        uiState = _uiState.asStateFlow()
+
         viewModelScope.launch {
-            app.accountStore.accountsFlow.collect { latest ->
-                _uiState.update { state ->
-                    val existingIds = latest.mapTo(HashSet()) { it.id }
-                    val prunedCustom = state.customSelectedAccountIds?.filterTo(LinkedHashSet()) { it in existingIds }
-                    val prunedExpanded = state.expandedAccountIds.filterTo(LinkedHashSet()) { it in existingIds }
-                    state.copy(
-                        accounts = latest,
-                        customSelectedAccountIds = prunedCustom,
-                        expandedAccountIds = prunedExpanded,
-                        ticketDomainWarning = state.ticket?.let { evaluateDomainWarning(it, latest) },
-                    )
-                }
+            accountStore.accountsFlow.collect { latest ->
+                applyAccountPoolSnapshot(latest)
             }
         }
         viewModelScope.launch {
-            app.accountStore.storageError.collect { err ->
+            accountStore.storageError.collect { err ->
                 _uiState.update { it.copy(storageError = err) }
             }
         }
     }
 
-    // ------------------------------------------------------------------ 导航与弹窗
+    override fun onCleared() {
+        synchronized(runStateLock) {
+            checkInJob?.cancel()
+            checkInJob = null
+            activeCheckInRunId = null
+            activeRunScannerSessionId = null
+            activeRunTicket = null
+            activeRunDryRun = false
+            activeRunPartialResults.clear()
+        }
+        toastJob?.cancel()
+        toastJob = null
+        super.onCleared()
+    }
+
+    // ------------------------------------------------------------------ 导航与设置
 
     fun selectTab(tab: NavTab) {
         _uiState.update { it.copy(selectedTab = tab) }
     }
 
-    fun openScanner() {
-        _uiState.update { it.copy(showScanner = true) }
+    fun setDryRun(enabled: Boolean) {
+        _uiState.update { it.copy(dryRun = enabled) }
     }
 
-    fun closeScanner() {
-        _uiState.update { it.copy(showScanner = false) }
-    }
-
-    fun openAddAccountSheet() {
-        _uiState.update { it.copy(showAddAccountSheet = true) }
-    }
-
-    fun closeAddAccountSheet() {
-        _uiState.update { it.copy(showAddAccountSheet = false) }
-    }
-
-    fun openQrLoginSheet() {
-        _uiState.update { it.copy(showQrLoginSheet = true) }
-    }
-
-    fun closeQrLoginSheet() {
-        _uiState.update { it.copy(showQrLoginSheet = false) }
-    }
-
-    fun consumeNotice(id: Long) {
-        _uiState.update { state ->
-            if (state.notice?.id == id) state.copy(notice = null) else state
+    fun updateScheduleSettings(
+        concurrency: Int = _uiState.value.concurrency,
+        staggerMs: Long = _uiState.value.staggerMs,
+        retryCount: Int = _uiState.value.retryCount,
+    ) {
+        _uiState.update {
+            it.copy(
+                concurrency = concurrency.coerceIn(1, 32),
+                staggerMs = staggerMs.coerceIn(0L, 1000L),
+                retryCount = retryCount.coerceIn(1, 5),
+            )
         }
-    }
-
-    fun consumePendingShare() {
-        _uiState.update { it.copy(pendingShareFile = null) }
     }
 
     fun dismissStorageError() {
-        app.accountStore.dismissStorageError()
+        accountStore.dismissStorageError()
+        _uiState.update { it.copy(storageError = null) }
     }
 
-    // ------------------------------------------------------------------ 二维码解析（绝不自动提交）
+    // ------------------------------------------------------------------ 账号多选（独立于 Account.enabled）
 
-    fun updateRawQrInput(text: String) {
-        _uiState.update { it.copy(rawQrInput = text) }
-    }
-
-    fun clearTicket() {
-        _uiState.update {
-            it.copy(
-                rawQrInput = "",
-                ticket = null,
-                ticketParsedAtMillis = null,
-                ticketDomainWarning = null,
-            )
-        }
-    }
-
-    fun onQrScanned(rawContent: String) {
-        _uiState.update { it.copy(showScanner = false) }
-        parseTicket(rawContent, fromScanner = true)
-    }
-
-    fun parseTicket(rawInput: String, fromScanner: Boolean = false) {
-        val trimmed = rawInput.trim()
-        if (trimmed.isEmpty()) {
-            postNotice("请先扫描或粘贴二维码内容", isError = true)
-            return
-        }
-        val parsed = QrParser.parse(trimmed, app.profile)
-        val warning = evaluateDomainWarning(parsed, _uiState.value.accounts)
-        _uiState.update {
-            it.copy(
-                rawQrInput = trimmed,
-                ticket = parsed,
-                ticketParsedAtMillis = nowMillis(),
-                ticketDomainWarning = warning,
-            )
-        }
-        when {
-            parsed.kind == TicketKind.LOGIN ->
-                postNotice("检测到登录二维码，请前往「账号舱」使用扫码登录", isError = true)
-            warning != null ->
-                postNotice("注意：二维码域名不在白名单内，请谨慎核对", isError = true)
-            parsed.kind == TicketKind.UNKNOWN ->
-                postNotice("已解析文本，但未识别为标准雨课堂二维码")
-            fromScanner ->
-                postNotice("已识别二维码，确认参数后点击下方开始签到")
-            else ->
-                postNotice("已解析：${parsed.summary()}")
-        }
-    }
-
-    // ------------------------------------------------------------------ 签到参数与账号选择
-
-    fun updateSettings(transform: (SignUiSettings) -> SignUiSettings) {
-        val next = transform(_uiState.value.settings).let { s ->
-            s.copy(
-                concurrency = s.concurrency.coerceIn(1, 32),
-                staggerMs = s.staggerMs.coerceIn(0L, 1000L),
-                maxAttemptsPerStrategy = s.maxAttemptsPerStrategy.coerceIn(1, 5),
-            )
-        }
-        persistSettings(next)
+    fun toggleAccountSelection(accountId: String) {
         _uiState.update { state ->
-            val clearCustom = state.settings.onlyEnabled != next.onlyEnabled
-            state.copy(
-                settings = next,
-                customSelectedAccountIds = if (clearCustom) null else state.customSelectedAccountIds,
-            )
-        }
-    }
-
-    /** 切换某个账号在“本次签到”中的选中态，绝不修改该账号持久化的 enabled 开关。 */
-    fun toggleTargetAccountForRun(accountId: String) {
-        _uiState.update { state ->
-            val currentIds = state.customSelectedAccountIds
-                ?: state.effectiveTargetAccounts().mapTo(LinkedHashSet()) { it.id }
-            val nextIds = currentIds.toMutableSet()
-            if (!nextIds.add(accountId)) {
-                nextIds.remove(accountId)
+            val next = state.selectedAccountIds.toMutableSet()
+            if (accountId in next) {
+                next.remove(accountId)
+            } else {
+                val target = state.accounts.firstOrNull { it.id == accountId }
+                if (target != null && target.enabled) {
+                    next.add(accountId)
+                }
             }
-            state.copy(customSelectedAccountIds = nextIds)
+            state.copy(selectedAccountIds = next)
         }
     }
 
-    fun selectAllAccountsForRun() {
+    fun toggleSelectAllEnabled() {
         _uiState.update { state ->
-            state.copy(customSelectedAccountIds = state.accounts.mapTo(LinkedHashSet()) { it.id })
+            val enabledIds = state.accounts.filter { it.enabled }.mapTo(LinkedHashSet()) { it.id }
+            val next = when {
+                enabledIds.isEmpty() -> emptySet()
+                enabledIds.all { it in state.selectedAccountIds } -> state.selectedAccountIds - enabledIds
+                else -> enabledIds
+            }
+            state.copy(selectedAccountIds = next)
         }
     }
 
-    fun resetTargetAccountsToEnabled() {
-        updateSettings { it.copy(onlyEnabled = true) }
-        _uiState.update { it.copy(customSelectedAccountIds = null) }
+    // ------------------------------------------------------------------ 二维码解析与域名信任校验
+
+    fun isCurrentTicketHostTrusted(): Boolean {
+        val ticket = _uiState.value.currentTicket ?: return true
+        return isTicketHostTrusted(ticket)
     }
 
-    // ------------------------------------------------------------------ 并发签到执行
+    fun isTicketHostTrusted(ticket: QrTicket): Boolean {
+        val url = ticket.url?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        val lowerUrl = url.lowercase()
+        if (lowerUrl.startsWith("app://yuketang/")) return true
+        if (profile.isAllowedQrUrl(url, account = null)) return true
+        return _uiState.value.accounts.any { account ->
+            account.enabled && profile.isAllowedQrUrl(url, account = account)
+        }
+    }
 
-    fun startSign() {
-        val snapshot = _uiState.value
-        val currentTicket = snapshot.ticket
-        if (currentTicket == null) {
-            postNotice("请先扫描或粘贴签到二维码", isError = true)
+    /**
+     * 解析扫描或粘贴的二维码文本。
+     * 当 [autoStartCheckIn] 为 `true` 时，对受信任的标准签到码（动态码或课堂码）在已选账号非空且无进行中批次时立即自动触发签到；
+     * 登录码、未知码、非受信任域名或默认 `false` 调用仅更新当前票据并提示，不自动发起签到请求。
+     */
+    fun applyQrInput(raw: String, autoStartCheckIn: Boolean = false) {
+        val ticket = QrParser.parse(raw, profile)
+        if (ticket.raw.isEmpty()) {
+            showToast("未检测到有效二维码内容", isError = true)
             return
         }
-        if (currentTicket.kind == TicketKind.LOGIN) {
-            postNotice("这是登录二维码，已拦截签到；请到「账号舱」扫码登录", isError = true)
+        _uiState.update { it.copy(currentTicket = ticket) }
+
+        if (!autoStartCheckIn) {
+            when (ticket.kind) {
+                TicketKind.DYNAMIC_CHECKIN -> showToast("已识别动态签到码")
+                TicketKind.LESSON_ONLY -> showToast("已识别课堂签到目标")
+                TicketKind.LOGIN -> showToast(
+                    "这是登录二维码而非课堂签到码；如需添加账号请前往「账号」页使用手机号验证码登录或手动导入",
+                    isError = true,
+                )
+                TicketKind.UNKNOWN -> showToast("未识别为标准签到码")
+            }
             return
         }
-        if (signJob?.isActive == true) return
 
-        val targets = snapshot.effectiveTargetAccounts()
-        if (targets.isEmpty()) {
-            postNotice("当前没有选中的签到账号，请先在账号舱添加或勾选", isError = true)
-            return
-        }
-
-        val options = buildSignOptions(snapshot.settings)
-        _uiState.update {
-            it.copy(
-                isSigning = true,
-                liveLogs = listOf(
-                    if (options.dryRun) {
-                        "▶ 开始演练：${targets.size} 个账号 · 并发 ${options.concurrency} · 错开 ${options.staggerMs}ms（零网络请求）"
+        when (ticket.kind) {
+            TicketKind.LOGIN -> {
+                showToast(
+                    "这是登录二维码而非课堂签到码；如需添加账号请前往「账号」页使用手机号验证码登录或手动导入",
+                    isError = true,
+                )
+            }
+            TicketKind.UNKNOWN -> {
+                showToast("未识别为标准签到码，已暂停自动签到", isError = true)
+            }
+            TicketKind.DYNAMIC_CHECKIN, TicketKind.LESSON_ONLY -> {
+                val state = _uiState.value
+                if (state.isCheckingIn) {
+                    showToast("当前正在签到中，已更新二维码，请稍后或取消后重试")
+                    return
+                }
+                val targets = state.selectedEnabledAccounts
+                if (targets.isEmpty()) {
+                    showToast("已识别签到码，请先选择至少一个已启用账号", isError = true)
+                    return
+                }
+                if (!isTicketHostTrusted(ticket)) {
+                    showToast("识别到非受信任域名，已暂停自动签到，请核对后再手动执行", isError = true)
+                    return
+                }
+                startCheckIn()
+                showToast(
+                    if (state.dryRun) {
+                        "已识别签到码，正在为 ${targets.size} 个账号演练签到"
                     } else {
-                        "▶ 开始并发签到：${targets.size} 个账号 · 并发 ${options.concurrency} · 错开 ${options.staggerMs}ms · 重试 ${options.maxAttemptsPerStrategy} 次"
+                        "已识别签到码，正在为 ${targets.size} 个账号自动签到"
                     },
-                ),
+                )
+            }
+        }
+    }
+
+    fun clearCurrentTicket() {
+        _uiState.update { it.copy(currentTicket = null) }
+    }
+
+    // ------------------------------------------------------------------ 持续扫码会话
+
+    fun openScanner() {
+        beginScannerSession()
+        _uiState.update {
+            it.copy(
+                showScanner = true,
+                pendingOpenPasteAfterScanner = false,
+            )
+        }
+    }
+
+    fun closeScanner(openManualPaste: Boolean = false) {
+        endScannerSession()
+        _uiState.update {
+            it.copy(
+                showScanner = false,
+                pendingOpenPasteAfterScanner = openManualPaste,
+            )
+        }
+    }
+
+    fun consumePendingOpenPasteAfterScanner() {
+        _uiState.update { it.copy(pendingOpenPasteAfterScanner = false) }
+    }
+
+    /** 进入持续扫码会话：重置本轮已成功自动禁用名单（绝不修改账号全局启停与勾选状态）。 */
+    fun beginScannerSession() {
+        synchronized(runStateLock) {
+            activeScannerSessionId = randomId()
+        }
+        _uiState.update { state ->
+            state.copy(
+                isScannerSessionActive = true,
+                scannerSessionSucceededAccountIds = emptySet(),
+                scannerSessionTargetAccountIds = state.selectedEnabledAccounts.mapTo(LinkedHashSet()) { it.id },
+                scannerOverlayNotification = null,
+                activeBatchSkippedCount = 0,
+            )
+        }
+    }
+
+    /** 退出持续扫码会话：清空会话级已成功禁用名单与悬浮通知，下次进入扫码界面自动重新开始。 */
+    fun endScannerSession() {
+        synchronized(runStateLock) {
+            activeScannerSessionId = null
+        }
+        _uiState.update {
+            it.copy(
+                isScannerSessionActive = false,
+                scannerSessionSucceededAccountIds = emptySet(),
+                scannerSessionTargetAccountIds = emptySet(),
+                scannerOverlayNotification = null,
+                activeBatchSkippedCount = 0,
+            )
+        }
+    }
+
+    fun dismissScannerOverlayNotification() {
+        _uiState.update { it.copy(scannerOverlayNotification = null) }
+    }
+
+    /** 在扫码页顶部点击状态胶囊时，按当前会话状态重新展示悬浮汇总。 */
+    fun presentScannerSessionStatusNotification() {
+        val state = _uiState.value
+        if (!state.isScannerSessionActive || state.isCheckingIn) return
+        val total = state.scannerSessionTotalCount
+        if (total <= 0) return
+
+        val succeeded = state.scannerSessionSucceededCount
+        val remaining = state.scannerSessionRemainingCount
+        val succeededNames = state.scannerSessionSucceededLabels
+
+        val notification = when {
+            remaining == 0 -> ScannerOverlayNotification(
+                kind = ScannerOverlayNotification.Kind.SUCCESS,
+                title = "本轮 $total 个账号已全部签到成功",
+                detail = "已成功账号本轮已自动禁用提交，退出后下次进入扫码将重置",
+                succeededLabels = succeededNames,
+                failedSummaries = emptyList(),
+                sessionSucceededCount = succeeded,
+                sessionTotalCount = total,
+            )
+            succeeded > 0 -> ScannerOverlayNotification(
+                kind = ScannerOverlayNotification.Kind.INFO,
+                title = "本轮已成功 $succeeded/$total 个账号",
+                detail = "以上账号本轮已自动禁用提交，继续扫码仅提交剩余 $remaining 个账号",
+                succeededLabels = succeededNames,
+                failedSummaries = emptyList(),
+                sessionSucceededCount = succeeded,
+                sessionTotalCount = total,
+            )
+            else -> ScannerOverlayNotification(
+                kind = ScannerOverlayNotification.Kind.INFO,
+                title = "本轮待签 $total 个账号",
+                detail = "对准签到二维码即可自动提交，成功账号将在本轮自动禁用重复提交",
+                succeededLabels = emptyList(),
+                failedSummaries = emptyList(),
+                sessionSucceededCount = 0,
+                sessionTotalCount = total,
+            )
+        }
+        _uiState.update { it.copy(scannerOverlayNotification = notification) }
+    }
+
+    /**
+     * 持续扫码页回调：
+     * - 留在扫码界面不退出；
+     * - 进行中批次期间静默忽略重复帧；
+     * - 严格拦截空码、登录码、未识别码与非受信任域名（零网络请求）；
+     * - 仅向本轮尚未成功的已选账号发起签到；若全部已成功则零请求并弹出悬浮提示；
+     * - 本轮已有成功批次时，拦截的无效码或全员已成功后的后续码不覆盖 `currentTicket`。
+     */
+    fun handleContinuousScannerQr(raw: String) {
+        val initialState = _uiState.value
+        if (initialState.isCheckingIn) return
+
+        val ticket = QrParser.parse(raw, profile)
+        val preserveExistingTicketOnNoOp =
+            initialState.scannerSessionSucceededAccountIds.isNotEmpty() && initialState.lastBatchTicket != null
+
+        if (ticket.raw.isEmpty()) {
+            _uiState.update { state ->
+                state.copy(
+                    scannerOverlayNotification = ScannerOverlayNotification(
+                        kind = ScannerOverlayNotification.Kind.WARNING,
+                        title = "未检测到有效二维码内容",
+                        detail = "请调整镜头距离或对准清晰完整的雨课堂签到二维码",
+                        sessionSucceededCount = state.scannerSessionSucceededCount,
+                        sessionTotalCount = state.scannerSessionTotalCount,
+                    ),
+                )
+            }
+            return
+        }
+
+        when (ticket.kind) {
+            TicketKind.LOGIN -> {
+                _uiState.update { state ->
+                    state.copy(
+                        currentTicket = if (preserveExistingTicketOnNoOp) state.currentTicket else ticket,
+                        scannerOverlayNotification = ScannerOverlayNotification(
+                            kind = ScannerOverlayNotification.Kind.WARNING,
+                            title = "这是登录二维码，非课堂签到码",
+                            detail = "未发起签到请求；如需添加账号请前往「账号」页登录",
+                            sessionSucceededCount = state.scannerSessionSucceededCount,
+                            sessionTotalCount = state.scannerSessionTotalCount,
+                        ),
+                    )
+                }
+                return
+            }
+            TicketKind.UNKNOWN -> {
+                _uiState.update { state ->
+                    state.copy(
+                        currentTicket = if (preserveExistingTicketOnNoOp) state.currentTicket else ticket,
+                        scannerOverlayNotification = ScannerOverlayNotification(
+                            kind = ScannerOverlayNotification.Kind.WARNING,
+                            title = "未识别为标准签到二维码",
+                            detail = "未发起签到请求，请对准雨课堂动态签到码或课堂二维码",
+                            sessionSucceededCount = state.scannerSessionSucceededCount,
+                            sessionTotalCount = state.scannerSessionTotalCount,
+                        ),
+                    )
+                }
+                return
+            }
+            TicketKind.DYNAMIC_CHECKIN, TicketKind.LESSON_ONLY -> Unit
+        }
+
+        if (!isTicketHostTrusted(ticket)) {
+            val hostText = ticket.host ?: "未知域名"
+            _uiState.update { state ->
+                state.copy(
+                    currentTicket = if (preserveExistingTicketOnNoOp) state.currentTicket else ticket,
+                    scannerOverlayNotification = ScannerOverlayNotification(
+                        kind = ScannerOverlayNotification.Kind.WARNING,
+                        title = "识别到非受信任域名",
+                        detail = "已拦截 $hostText，未发起网络请求；请确认二维码来源",
+                        sessionSucceededCount = state.scannerSessionSucceededCount,
+                        sessionTotalCount = state.scannerSessionTotalCount,
+                    ),
+                )
+            }
+            return
+        }
+
+        val selected = initialState.selectedEnabledAccounts
+        if (selected.isEmpty()) {
+            _uiState.update { state ->
+                state.copy(
+                    currentTicket = if (preserveExistingTicketOnNoOp) state.currentTicket else ticket,
+                    scannerOverlayNotification = ScannerOverlayNotification(
+                        kind = ScannerOverlayNotification.Kind.WARNING,
+                        title = "请先选择至少一个已启用账号",
+                        detail = "关闭扫码页并在签到页勾选账号后再试",
+                        sessionSucceededCount = 0,
+                        sessionTotalCount = 0,
+                    ),
+                )
+            }
+            return
+        }
+
+        synchronized(runStateLock) {
+            if (activeScannerSessionId == null) {
+                activeScannerSessionId = randomId()
+            }
+        }
+        _uiState.update { state ->
+            state.copy(
+                isScannerSessionActive = true,
+                scannerSessionTargetAccountIds = state.scannerSessionTargetAccountIds.ifEmpty {
+                    selected.mapTo(LinkedHashSet()) { it.id }
+                },
             )
         }
 
-        val engine = app.engineWith { line -> appendLog(line) }
-        signJob = viewModelScope.launch {
-            try {
-                val report = withContext(Dispatchers.IO) {
-                    runBatchPreservingEnabled(engine, targets, currentTicket, options)
-                }
-                val summary = if (report.dryRunCount > 0) {
-                    "✔ 演练完成：模拟 ${report.dryRunCount} · 成功 ${report.successCount} · 失败 ${report.failedCount} · 耗时 ${report.elapsedMs}ms"
-                } else {
-                    "✔ 完成：成功 ${report.successCount} · 失败 ${report.failedCount} · 耗时 ${report.elapsedMs}ms"
-                }
-                appendLog(summary)
-                _uiState.update {
-                    it.copy(
-                        isSigning = false,
-                        report = report,
-                        resultFilter = ResultFilter.ALL,
-                        selectedTab = NavTab.RESULTS,
-                    )
-                }
-                postNotice(summary)
-            } catch (e: CancellationException) {
-                _uiState.update { it.copy(isSigning = false) }
-                throw e
-            } catch (e: Throwable) {
-                val msg = e.message ?: e.javaClass.simpleName
-                appendLog("✖ 签到异常：$msg")
-                _uiState.update { it.copy(isSigning = false) }
-                postNotice("签到执行失败：$msg", isError = true)
+        val currentState = _uiState.value
+        val remaining = currentState.scannerSessionRemainingAccounts
+        if (remaining.isEmpty()) {
+            _uiState.update { state ->
+                state.copy(
+                    currentTicket = if (state.lastBatchTicket == null) ticket else state.currentTicket,
+                    scannerOverlayNotification = ScannerOverlayNotification(
+                        kind = ScannerOverlayNotification.Kind.SUCCESS,
+                        title = "本轮所选账号已全部签到成功",
+                        detail = "已成功账号本轮已自动禁用提交，重复扫码不会再发送请求",
+                        succeededLabels = state.scannerSessionSucceededLabels,
+                        failedSummaries = emptyList(),
+                        sessionSucceededCount = state.scannerSessionSucceededCount,
+                        sessionTotalCount = state.scannerSessionTotalCount,
+                    ),
+                )
             }
-        }
-    }
-
-    fun clearLogs() {
-        _uiState.update { it.copy(liveLogs = emptyList()) }
-    }
-
-    // ------------------------------------------------------------------ 报文实验室：筛选、展开、重试、安全导出
-
-    fun setResultFilter(filter: ResultFilter) {
-        _uiState.update { it.copy(resultFilter = filter) }
-    }
-
-    fun toggleResultExpanded(accountId: String) {
-        _uiState.update { state ->
-            val next = state.expandedAccountIds.toMutableSet()
-            if (!next.add(accountId)) next.remove(accountId)
-            state.copy(expandedAccountIds = next)
-        }
-    }
-
-    /**
-     * 重试失败项：
-     * - 严格绑定 `report.ticket`，绝不混用新扫的二维码；
-     * - 绝不污染全局 `settings`（尤其是 `dryRun`）；
-     * - 绝不用 `.copy(enabled = true)` 污染回写账号的 `enabled` 状态。
-     */
-    fun retryFailed() {
-        val currentReport = _uiState.value.report
-        if (currentReport == null) {
-            postNotice("当前没有可重试的批次报告", isError = true)
-            return
-        }
-        if (retryJob?.isActive == true || _uiState.value.isSigning) return
-
-        val failed = currentReport.results.filter { !it.ok && it.state != SignState.DRY_RUN }
-        if (failed.isEmpty()) {
-            postNotice("当前批次没有需要重试的失败项")
             return
         }
 
-        val latestById = app.accountStore.load().associateBy { it.id }
-        val targets = failed.mapNotNull { latestById[it.accountId] }
-        if (targets.isEmpty()) {
-            postNotice("失败项对应的账号已不存在，请检查账号舱", isError = true)
-            return
+        val dryRun = currentState.dryRun
+        val skippedBeforeRun = if (dryRun) 0 else maxOf(0, selected.size - remaining.size)
+        _uiState.update {
+            it.copy(
+                currentTicket = ticket,
+                lastBatchTicket = ticket,
+                lastBatchWasDryRun = dryRun,
+            )
         }
-
-        // 本地副本选项：强制真实提交而不覆盖用户全局 settings.dryRun
-        val retryOptions = buildSignOptions(_uiState.value.settings).copy(dryRun = false)
-        val boundTicket = currentReport.ticket
-        val engine = app.engineWith { line -> appendLog("[重试] $line") }
-
-        _uiState.update { it.copy(isRetrying = true) }
-        retryJob = viewModelScope.launch {
-            try {
-                val retried = withContext(Dispatchers.IO) {
-                    runBatchPreservingEnabled(engine, targets, boundTicket, retryOptions)
-                }
-                val merged = mergeReports(currentReport, retried)
-                _uiState.update {
-                    it.copy(
-                        isRetrying = false,
-                        report = merged,
-                    )
-                }
-                postNotice("重试完成：${targets.size} 个账号（本批累计成功 ${merged.successCount}）")
-            } catch (e: CancellationException) {
-                _uiState.update { it.copy(isRetrying = false) }
-                throw e
-            } catch (e: Throwable) {
-                _uiState.update { it.copy(isRetrying = false) }
-                postNotice("重试失败：${e.message ?: e.javaClass.simpleName}", isError = true)
-            }
-        }
-    }
-
-    fun exportAndShareReport() {
-        val currentReport = _uiState.value.report
-        if (currentReport == null || currentReport.results.isEmpty()) {
-            postNotice("还没有可导出的签到结果", isError = true)
-            return
-        }
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { ReportExporter.export(app, currentReport) }
-            }
-            result.onSuccess { file ->
-                _uiState.update { it.copy(pendingShareFile = file) }
-                postNotice("已生成脱敏报告：${file.name}")
-            }.onFailure { err ->
-                postNotice("导出失败：${err.message ?: err.javaClass.simpleName}", isError = true)
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ 账号舱操作
-
-    fun addManualAccount(
-        label: String,
-        host: String,
-        scheme: String,
-        bearer: String?,
-        sessionId: String?,
-        csrfToken: String?,
-        note: String,
-    ) {
-        val cleanBearer = stripBearerPrefix(bearer)
-        val cleanSession = sessionId?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanCsrf = csrfToken?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanHost = host.trim()
-        val cleanScheme = scheme.trim().lowercase().ifEmpty { "https" }
-
-        val account = Account(
-            id = randomId(),
-            label = label.trim(),
-            host = cleanHost,
-            scheme = cleanScheme,
-            bearer = cleanBearer,
-            sessionId = cleanSession,
-            csrfToken = cleanCsrf,
-            enabled = true,
-            createdAt = nowMillis(),
-            note = note.trim(),
+        runCheckIn(
+            targets = remaining,
+            ticket = ticket,
+            dryRun = dryRun,
+            replacingResults = currentState.scannerSessionSucceededAccountIds.isEmpty(),
+            fromScannerSession = true,
+            skippedCount = skippedBeforeRun,
         )
-        app.accountStore.upsert(account)
-        _uiState.update { it.copy(showAddAccountSheet = false) }
-        postNotice("已加密保存账号「${account.label}」")
     }
 
-    fun onQrLoginAuthorized(account: Account) {
-        app.accountStore.upsert(account)
-        postNotice("扫码登录成功：${account.label}")
-    }
+    // ------------------------------------------------------------------ 批量签到执行、重试与取消
 
-    fun toggleAccountEnabled(account: Account, enabled: Boolean) {
-        app.accountStore.upsert(account.copy(enabled = enabled))
-        postNotice(if (enabled) "已启用「${account.label}」" else "已停用「${account.label}」")
-    }
-
-    fun deleteAccount(account: Account) {
-        app.accountStore.remove(account.id)
-        postNotice("已删除账号「${account.label}」")
-    }
-
-    fun verifyAccount(account: Account) {
-        if (account.id in _uiState.value.verifyingAccountIds) return
-        _uiState.update { it.copy(verifyingAccountIds = it.verifyingAccountIds + account.id) }
-        viewModelScope.launch {
-            try {
-                val verified = withContext(Dispatchers.IO) {
-                    runCatching { app.loginService.verify(account) }.getOrNull()
-                }
-                if (verified != null) {
-                    app.accountStore.updateSessionPreservingEnabled(verified)
-                    postNotice("会话有效：${verified.label}")
-                } else {
-                    postNotice("「${account.label}」会话校验未通过，可能需要重新登录", isError = true)
-                }
-            } finally {
-                _uiState.update { it.copy(verifyingAccountIds = it.verifyingAccountIds - account.id) }
-            }
-        }
-    }
-
-    fun verifyAllAccounts() {
-        val current = _uiState.value.accounts.filter { it.hasCredential }
-        if (current.isEmpty()) {
-            postNotice("没有可校验的账号")
+    fun startCheckIn() {
+        val state = _uiState.value
+        if (state.isCheckingIn) return
+        val ticket = state.currentTicket ?: run {
+            showToast("请先扫描或粘贴签到二维码", isError = true)
             return
         }
-        current.forEach { verifyAccount(it) }
+        if (ticket.kind == TicketKind.LOGIN) {
+            showToast(
+                "这是登录二维码而非课堂签到码；如需添加账号请前往「账号」页使用手机号验证码登录或手动导入",
+                isError = true,
+            )
+            return
+        }
+        val targets = state.selectedEnabledAccounts
+        if (targets.isEmpty()) {
+            showToast("请至少选择一个已启用账号", isError = true)
+            return
+        }
+
+        val dryRun = state.dryRun
+        _uiState.update {
+            it.copy(
+                lastBatchTicket = ticket,
+                lastBatchWasDryRun = dryRun,
+            )
+        }
+        runCheckIn(
+            targets = targets,
+            ticket = ticket,
+            dryRun = dryRun,
+            replacingResults = true,
+            fromScannerSession = false,
+            skippedCount = 0,
+        )
     }
 
-    // ------------------------------------------------------------------ 内部工具
+    fun retryFailed() {
+        val state = _uiState.value
+        if (state.isCheckingIn) return
+        val ticket = state.lastBatchTicket ?: run {
+            showToast("当前没有可重试的签到目标", isError = true)
+            return
+        }
+        val failedIds = state.results
+            .filter { it.state.isFailureLike }
+            .mapTo(HashSet()) { it.accountId }
+        val targets = state.accounts.filter { it.enabled && it.id in failedIds }
+        if (targets.isEmpty()) {
+            showToast("没有可重试的失败账号")
+            return
+        }
 
-    /**
-     * 并发执行指定账号列表，彻底避免 `.copy(enabled = true)` 污染回写：
-     * - 当全部目标均已启用时直接调用 [SignInEngine.signInAll]；
-     * - 当包含禁用账号（用户手动指定或重试失败项）时直接并发调度 [SignInEngine.signIn]，
-     *   既保留并发/错开语义，又绝不篡改任何账号的 `enabled` 标志。
-     */
-    private suspend fun runBatchPreservingEnabled(
-        engine: SignInEngine,
+        _uiState.update { it.copy(lastBatchWasDryRun = false) }
+        runCheckIn(
+            targets = targets,
+            ticket = ticket,
+            dryRun = false,
+            replacingResults = false,
+            fromScannerSession = false,
+            skippedCount = 0,
+        )
+    }
+
+    fun cancelCheckIn() {
+        val partialResults: List<SignResult>
+        val partialTicket: QrTicket?
+        val partialDryRun: Boolean
+        val wasActiveScannerRun: Boolean
+        val wasCheckingIn: Boolean
+        val jobToCancel: Job?
+
+        synchronized(runStateLock) {
+            partialResults = activeRunPartialResults.toList()
+            partialTicket = activeRunTicket
+            partialDryRun = activeRunDryRun
+            wasActiveScannerRun = activeRunScannerSessionId != null &&
+                activeRunScannerSessionId == activeScannerSessionId &&
+                _uiState.value.isScannerSessionActive
+            wasCheckingIn = _uiState.value.isCheckingIn
+            jobToCancel = checkInJob
+
+            checkInJob = null
+            activeCheckInRunId = null
+            activeRunScannerSessionId = null
+            activeRunTicket = null
+            activeRunDryRun = false
+            activeRunPartialResults.clear()
+        }
+
+        jobToCancel?.cancel()
+
+        if (!wasCheckingIn) {
+            _uiState.update { it.copy(activeBatchSkippedCount = 0) }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isCheckingIn = false,
+                activeBatchSkippedCount = 0,
+            )
+        }
+
+        if (partialTicket != null && partialResults.isNotEmpty()) {
+            appendHistoryEntry(
+                ticket = partialTicket,
+                dryRun = partialDryRun,
+                results = partialResults,
+            )
+        }
+
+        val latestState = _uiState.value
+        if (wasActiveScannerRun || latestState.isScannerSessionActive) {
+            val completedSucceeded = partialResults
+                .filter { it.state.isSuccessLike }
+                .map { it.label }
+            _uiState.update { state ->
+                state.copy(
+                    scannerOverlayNotification = ScannerOverlayNotification(
+                        kind = ScannerOverlayNotification.Kind.INFO,
+                        title = "已取消本次签到",
+                        detail = if (partialResults.isEmpty()) {
+                            "可继续对准二维码重新扫描"
+                        } else {
+                            "已保留已完成的 ${partialResults.size} 条结果至历史记录，可继续扫码"
+                        },
+                        succeededLabels = completedSucceeded,
+                        sessionSucceededCount = state.scannerSessionSucceededCount,
+                        sessionTotalCount = state.scannerSessionTotalCount,
+                    ),
+                )
+            }
+        } else {
+            showToast("已取消签到")
+        }
+    }
+
+    private fun runCheckIn(
         targets: List<Account>,
         ticket: QrTicket,
-        options: SignOptions,
-    ): SignBatchReport {
-        if (targets.all { it.enabled }) {
-            return engine.signInAll(targets, ticket, options)
+        dryRun: Boolean,
+        replacingResults: Boolean,
+        fromScannerSession: Boolean,
+        skippedCount: Int,
+    ) {
+        val runId = randomId()
+        val capturedScannerSessionId: String?
+        val previousJob: Job?
+
+        synchronized(runStateLock) {
+            previousJob = checkInJob
+            capturedScannerSessionId = if (fromScannerSession) activeScannerSessionId else null
+            activeCheckInRunId = runId
+            activeRunScannerSessionId = capturedScannerSessionId
+            activeRunTicket = ticket
+            activeRunDryRun = dryRun
+            activeRunPartialResults.clear()
         }
-        val started = nowMillis()
-        val semaphore = Semaphore(options.concurrency)
-        val results = coroutineScope {
-            targets.mapIndexed { index, account ->
-                async {
-                    if (options.staggerMs > 0) delay(index * options.staggerMs)
-                    semaphore.withPermit {
-                        try {
-                            engine.signIn(account, ticket, options)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Throwable) {
-                            SignResult(
-                                accountId = account.id,
-                                label = account.label,
-                                state = SignState.ERROR,
-                                message = e.message ?: e.javaClass.simpleName ?: "未知错误",
+        previousJob?.cancel()
+
+        val stateSnapshot = _uiState.value
+        val options = SignOptions(
+            concurrency = stateSnapshot.concurrency.coerceIn(1, 32),
+            maxAttemptsPerStrategy = stateSnapshot.retryCount.coerceIn(1, 5),
+            baseBackoffMs = 800L,
+            stopWhenTicketExpired = true,
+            dryRun = dryRun,
+            staggerMs = stateSnapshot.staggerMs.coerceIn(0L, 1000L),
+        )
+        val snapshotById = targets.associateBy { it.id }
+
+        _uiState.update { state ->
+            state.copy(
+                isCheckingIn = true,
+                checkInCompletedCount = 0,
+                checkInTotalCount = targets.size,
+                activeBatchSkippedCount = maxOf(0, skippedCount),
+                results = if (replacingResults) emptyList() else state.results,
+            )
+        }
+
+        val engine = engineFactory { updated ->
+            val snapshot = snapshotById[updated.id]
+            val staleBearerToClear = if (!snapshot?.bearer.isNullOrBlank() && updated.bearer.isNullOrBlank()) {
+                snapshot?.bearer
+            } else {
+                null
+            }
+            accountStore.updateSessionPreservingEnabled(
+                updated = updated,
+                verifiedName = null,
+                clearingStaleBearer = staleBearerToClear,
+            )
+        }
+
+        val newJob = viewModelScope.launch {
+            try {
+                val report = withContext(ioDispatcher) {
+                    engine.signInAll(
+                        accounts = targets,
+                        ticket = ticket,
+                        options = options,
+                        onProgress = { partial ->
+                            handlePartialProgress(
+                                runId = runId,
+                                capturedScannerSessionId = capturedScannerSessionId,
+                                capturedDryRun = dryRun,
+                                partial = partial,
+                                snapshot = snapshotById[partial.accountId],
+                            )
+                        },
+                    )
+                }
+
+                if (!isActive) return@launch
+
+                val batchResults = report.results
+                val matchesCurrentScannerSession: Boolean
+                synchronized(runStateLock) {
+                    if (activeCheckInRunId != runId) return@synchronized
+                    matchesCurrentScannerSession = capturedScannerSessionId != null &&
+                        _uiState.value.isScannerSessionActive &&
+                        activeScannerSessionId == capturedScannerSessionId
+
+                    for (result in batchResults) {
+                        mergeRefreshedAccountIfNeeded(
+                            result = result,
+                            snapshot = snapshotById[result.accountId],
+                        )
+                    }
+
+                    val latestAccounts = accountStore.accountsFlow.value
+                    _uiState.update { state ->
+                        var mergedResults = state.results
+                        var nextSucceededIds = state.scannerSessionSucceededAccountIds
+                        for (result in batchResults) {
+                            mergedResults = upsertResultInList(mergedResults, result)
+                            if (matchesCurrentScannerSession && !dryRun && result.state.isSuccessLike) {
+                                nextSucceededIds = nextSucceededIds + result.accountId
+                            }
+                        }
+                        state.copy(
+                            accounts = latestAccounts,
+                            results = mergedResults,
+                            checkInCompletedCount = batchResults.size,
+                            scannerSessionSucceededAccountIds = nextSucceededIds,
+                        )
+                    }
+
+                    if (batchResults.isNotEmpty()) {
+                        appendHistoryEntry(
+                            ticket = ticket,
+                            dryRun = dryRun,
+                            results = batchResults,
+                        )
+                    }
+
+                    if (matchesCurrentScannerSession) {
+                        val notification = makeScannerOverlayNotification(
+                            batchResults = batchResults,
+                            dryRun = dryRun,
+                        )
+                        _uiState.update { it.copy(scannerOverlayNotification = notification) }
+                    } else {
+                        val okCount = batchResults.count { it.state.isSuccessLike }
+                        val firstFailed = batchResults.firstOrNull { it.state.isFailureLike }
+                        when {
+                            dryRun -> showToast("演练完成：已模拟 ${batchResults.size} 个账号，未发起网络请求")
+                            okCount < batchResults.size && firstFailed != null -> showToast(
+                                message = "签到失败（$okCount/${batchResults.size}）：${firstFailed.diagnosticReason}",
+                                isError = true,
+                                durationMs = TOAST_DURATION_ERROR_MS,
+                            )
+                            else -> showToast("签到完成：成功 $okCount / ${batchResults.size}")
+                        }
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            isCheckingIn = false,
+                            activeBatchSkippedCount = 0,
+                        )
+                    }
+                    checkInJob = null
+                    activeCheckInRunId = null
+                    activeRunScannerSessionId = null
+                    activeRunTicket = null
+                    activeRunDryRun = false
+                    activeRunPartialResults.clear()
+                }
+            } catch (ce: CancellationException) {
+                synchronized(runStateLock) {
+                    if (activeCheckInRunId == runId) {
+                        checkInJob = null
+                        activeCheckInRunId = null
+                        activeRunScannerSessionId = null
+                        activeRunTicket = null
+                        activeRunDryRun = false
+                        activeRunPartialResults.clear()
+                        _uiState.update {
+                            it.copy(
+                                isCheckingIn = false,
+                                activeBatchSkippedCount = 0,
                             )
                         }
                     }
                 }
-            }.awaitAll()
+                throw ce
+            } catch (t: Throwable) {
+                var shouldToast = false
+                synchronized(runStateLock) {
+                    if (activeCheckInRunId == runId) {
+                        shouldToast = true
+                        checkInJob = null
+                        activeCheckInRunId = null
+                        activeRunScannerSessionId = null
+                        activeRunTicket = null
+                        activeRunDryRun = false
+                        activeRunPartialResults.clear()
+                        _uiState.update {
+                            it.copy(
+                                isCheckingIn = false,
+                                activeBatchSkippedCount = 0,
+                            )
+                        }
+                    }
+                }
+                if (shouldToast) {
+                    val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                    showToast("签到执行失败：$detail", isError = true)
+                }
+            }
         }
-        return SignBatchReport(results, started, nowMillis(), ticket)
+
+        synchronized(runStateLock) {
+            if (activeCheckInRunId == runId) {
+                checkInJob = newJob
+            }
+        }
     }
 
-    private fun mergeReports(old: SignBatchReport, retried: SignBatchReport): SignBatchReport {
-        val updated = retried.results.associateBy { it.accountId }
-        val merged = old.results.map { updated[it.accountId] ?: it } +
-            retried.results.filter { r -> old.results.none { it.accountId == r.accountId } }
-        return SignBatchReport(
-            results = merged,
-            startedAt = old.startedAt,
-            finishedAt = retried.finishedAt,
-            ticket = old.ticket,
+    private fun handlePartialProgress(
+        runId: String,
+        capturedScannerSessionId: String?,
+        capturedDryRun: Boolean,
+        partial: SignResult,
+        snapshot: Account?,
+    ) {
+        synchronized(runStateLock) {
+            if (activeCheckInRunId != runId) return
+            upsertPartialResultLocked(partial)
+            mergeRefreshedAccountIfNeeded(partial, snapshot)
+
+            val shouldMarkSucceeded = capturedScannerSessionId != null &&
+                !capturedDryRun &&
+                partial.state.isSuccessLike &&
+                _uiState.value.isScannerSessionActive &&
+                activeScannerSessionId == capturedScannerSessionId
+
+            val latestAccounts = accountStore.accountsFlow.value
+            _uiState.update { state ->
+                state.copy(
+                    accounts = latestAccounts,
+                    checkInCompletedCount = state.checkInCompletedCount + 1,
+                    results = upsertResultInList(state.results, partial),
+                    scannerSessionSucceededAccountIds = if (shouldMarkSucceeded) {
+                        state.scannerSessionSucceededAccountIds + partial.accountId
+                    } else {
+                        state.scannerSessionSucceededAccountIds
+                    },
+                )
+            }
+        }
+    }
+
+    private fun makeScannerOverlayNotification(
+        batchResults: List<SignResult>,
+        dryRun: Boolean,
+    ): ScannerOverlayNotification {
+        val state = _uiState.value
+        val totalSession = state.scannerSessionTotalCount
+        val succeededSession = state.scannerSessionSucceededCount
+        val remainingCount = state.scannerSessionRemainingCount
+
+        if (dryRun) {
+            return ScannerOverlayNotification(
+                kind = ScannerOverlayNotification.Kind.INFO,
+                title = "演练完成（已模拟 ${batchResults.size} 个账号）",
+                detail = "演练模式未发起网络请求，账号未计入本轮成功禁用名单",
+                succeededLabels = batchResults.map { it.label },
+                failedSummaries = emptyList(),
+                sessionSucceededCount = succeededSession,
+                sessionTotalCount = totalSession,
+            )
+        }
+
+        val newlySucceeded = batchResults.filter { it.state.isSuccessLike }
+        val failed = batchResults.filter { it.state.isFailureLike }
+        val newlySucceededLabels = newlySucceeded.map { it.label }
+        val failedSummaries = failed.map { "${it.label}：${it.diagnosticReason}" }
+
+        if (newlySucceeded.isNotEmpty() && failed.isEmpty()) {
+            val (title, detail) = if (remainingCount == 0 && totalSession > 0) {
+                "本轮 $totalSession 个账号已全部签到成功" to "已成功账号本轮已自动禁用提交，继续扫码不会重复发送请求"
+            } else {
+                "本次 ${newlySucceeded.size} 个账号签到成功" to "已成功账号本轮已自动禁用提交，可继续扫描二维码"
+            }
+            return ScannerOverlayNotification(
+                kind = ScannerOverlayNotification.Kind.SUCCESS,
+                title = title,
+                detail = detail,
+                succeededLabels = newlySucceededLabels,
+                failedSummaries = emptyList(),
+                sessionSucceededCount = succeededSession,
+                sessionTotalCount = totalSession,
+            )
+        }
+
+        if (newlySucceeded.isNotEmpty() && failed.isNotEmpty()) {
+            return ScannerOverlayNotification(
+                kind = ScannerOverlayNotification.Kind.PARTIAL,
+                title = "本次成功 ${newlySucceeded.size} 个 · 失败 ${failed.size} 个",
+                detail = "已成功账号本轮已自动禁用提交，再次扫码仅提交剩余 $remainingCount 个失败账号",
+                succeededLabels = newlySucceededLabels,
+                failedSummaries = failedSummaries,
+                sessionSucceededCount = succeededSession,
+                sessionTotalCount = totalSession,
+            )
+        }
+
+        val title = if (failed.isEmpty()) {
+            "本次未产生新的签到结果"
+        } else {
+            "本次 ${failed.size} 个账号签到失败"
+        }
+        val detail = if (succeededSession > 0) {
+            "本轮已有 $succeededSession/$totalSession 个成功账号已自动跳过，可继续扫码重试剩余 $remainingCount 个"
+        } else {
+            "请对准最新动态签到码重试，或关闭后在记录页查看完整日志"
+        }
+        return ScannerOverlayNotification(
+            kind = ScannerOverlayNotification.Kind.FAILURE,
+            title = title,
+            detail = detail,
+            succeededLabels = emptyList(),
+            failedSummaries = failedSummaries,
+            sessionSucceededCount = succeededSession,
+            sessionTotalCount = totalSession,
         )
     }
 
-    private fun buildSignOptions(s: SignUiSettings): SignOptions = SignOptions(
-        concurrency = s.concurrency.coerceIn(1, 32),
-        maxAttemptsPerStrategy = s.maxAttemptsPerStrategy.coerceIn(1, 5),
-        baseBackoffMs = 800L,
-        stopWhenTicketExpired = s.stopWhenTicketExpired,
-        dryRun = s.dryRun,
-        staggerMs = s.staggerMs.coerceIn(0L, 1000L),
-    )
+    // ------------------------------------------------------------------ 账号管理与手机号登录保存
 
-    private fun evaluateDomainWarning(ticket: QrTicket, accounts: List<Account>): String? {
-        val rawUrl = ticket.url ?: return null
-        val scheme = rawUrl.substringBefore("://", "").lowercase()
-        if (scheme != "https" && scheme != "http") return null
+    fun addOrUpdateAccount(account: Account) {
+        val sanitized = sanitizeAccount(account)
+        val existed = _uiState.value.accounts.any { it.id == sanitized.id }
 
-        // 直接复用 core ProtocolProfile.validateQrUrl 单一真源校验逻辑
-        val baseReason = app.profile.validateQrUrl(rawUrl, account = null) ?: return null
-        val allowedByAnyAccount = accounts.any { acc -> app.profile.isAllowedQrUrl(rawUrl, acc) }
-        if (allowedByAnyAccount) return null
+        accountStore.upsert(sanitized)
+        val latestAccounts = accountStore.accountsFlow.value
 
-        return "$baseReason。引擎已启用严格同源/白名单防护，不会向该第三方或未授权地址外发任何账号凭据。"
-    }
-
-    private fun appendLog(line: String) {
-        if (line.isBlank()) return
         _uiState.update { state ->
-            val updated = (state.liveLogs + line).takeLast(MAX_LOG_LINES)
-            state.copy(liveLogs = updated)
+            val enabledIds = latestAccounts.filter { it.enabled }.mapTo(HashSet()) { it.id }
+            val nextSelected = state.selectedAccountIds
+                .filterTo(LinkedHashSet()) { it in enabledIds }
+            if (!sanitized.enabled) {
+                nextSelected.remove(sanitized.id)
+            } else if (!existed) {
+                nextSelected.add(sanitized.id)
+            }
+            state.copy(
+                accounts = latestAccounts,
+                selectedAccountIds = nextSelected,
+                storageError = accountStore.storageError.value,
+            )
+        }
+        showToast("已保存账号：${sanitized.label}")
+    }
+
+    fun savePhoneLoggedInAccount(account: Account) {
+        val sanitized = sanitizeAccount(account)
+        accountStore.upsert(sanitized)
+        val latestAccounts = accountStore.accountsFlow.value
+
+        _uiState.update { state ->
+            val enabledIds = latestAccounts.filter { it.enabled }.mapTo(HashSet()) { it.id }
+            val nextSelected = state.selectedAccountIds
+                .filterTo(LinkedHashSet()) { it in enabledIds }
+            if (sanitized.enabled) {
+                nextSelected.add(sanitized.id)
+            }
+            state.copy(
+                accounts = latestAccounts,
+                selectedAccountIds = nextSelected,
+                storageError = accountStore.storageError.value,
+            )
+        }
+        showToast("已保存账号：${sanitized.label}")
+    }
+
+    fun toggleAccountEnabled(id: String, enabled: Boolean) {
+        val updated = accountStore.setEnabled(id, enabled) ?: return
+        val latestAccounts = accountStore.accountsFlow.value
+        _uiState.update { state ->
+            val enabledIds = latestAccounts.filter { it.enabled }.mapTo(HashSet()) { it.id }
+            val nextSelected = state.selectedAccountIds
+                .filterTo(LinkedHashSet()) { it in enabledIds }
+            if (updated.enabled) {
+                nextSelected.add(id)
+            } else {
+                nextSelected.remove(id)
+            }
+            state.copy(
+                accounts = latestAccounts,
+                selectedAccountIds = nextSelected,
+            )
         }
     }
 
-    private fun postNotice(message: String, isError: Boolean = false) {
+    fun deleteAccount(id: String) {
+        accountStore.remove(id)
+        val latestAccounts = accountStore.accountsFlow.value
+        _uiState.update { state ->
+            state.copy(
+                accounts = latestAccounts,
+                selectedAccountIds = state.selectedAccountIds - id,
+                verifyingAccountIds = state.verifyingAccountIds - id,
+                scannerSessionSucceededAccountIds = state.scannerSessionSucceededAccountIds - id,
+                scannerSessionTargetAccountIds = state.scannerSessionTargetAccountIds - id,
+            )
+        }
+        showToast("已删除账号")
+    }
+
+    fun verifyAccount(id: String) {
+        val state = _uiState.value
+        val snapshot = state.accounts.firstOrNull { it.id == id } ?: return
+        if (id in state.verifyingAccountIds) return
+        if (!snapshot.hasCredential) {
+            showToast("账号未配置凭据", isError = true)
+            return
+        }
+
+        _uiState.update { it.copy(verifyingAccountIds = it.verifyingAccountIds + id) }
+
+        viewModelScope.launch {
+            try {
+                val snapshotHadBearer = !snapshot.bearer.isNullOrBlank()
+                val verified = withContext(ioDispatcher) {
+                    api.fetchMe(snapshot)
+                }
+                val refreshed = verified.refreshedAccount
+                if (refreshed != null) {
+                    val refreshedHasBearer = !refreshed.bearer.isNullOrBlank()
+                    val staleBearerToClear = if (snapshotHadBearer && !refreshedHasBearer) {
+                        snapshot.bearer
+                    } else {
+                        null
+                    }
+                    accountStore.updateSessionPreservingEnabled(
+                        updated = refreshed,
+                        verifiedName = verified.name,
+                        clearingStaleBearer = staleBearerToClear,
+                    )
+                    applyAccountPoolSnapshot(accountStore.accountsFlow.value)
+                }
+                val currentLabel = _uiState.value.accounts.firstOrNull { it.id == id }?.label
+                val displayName = verified.name?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: currentLabel
+                    ?: snapshot.label
+                showToast("验证通过：$displayName")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                showToast("验证失败：$detail", isError = true)
+            } finally {
+                _uiState.update { it.copy(verifyingAccountIds = it.verifyingAccountIds - id) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 记录、历史管理与脱敏导出
+
+    fun clearResults() {
         _uiState.update {
-            it.copy(notice = UiNotice(id = noticeSeq.incrementAndGet(), message = message, isError = isError))
+            it.copy(
+                results = emptyList(),
+                lastBatchTicket = null,
+                lastBatchWasDryRun = false,
+            )
         }
     }
 
-    private fun loadSettings(): SignUiSettings = SignUiSettings(
-        concurrency = prefs.getInt(KEY_CONCURRENCY, 4).coerceIn(1, 32),
-        staggerMs = prefs.getLong(KEY_STAGGER_MS, 60L).coerceIn(0L, 1000L),
-        maxAttemptsPerStrategy = prefs.getInt(KEY_MAX_ATTEMPTS, 3).coerceIn(1, 5),
-        stopWhenTicketExpired = prefs.getBoolean(KEY_STOP_EXPIRED, true),
-        dryRun = prefs.getBoolean(KEY_DRY_RUN, false),
-        onlyEnabled = prefs.getBoolean(KEY_ONLY_ENABLED, true),
-    )
+    fun deleteResult(resultId: String) {
+        val current = _uiState.value.results
+        val next = current.filterNot { it.id == resultId }
+        if (next.size == current.size) return
+        _uiState.update { state ->
+            state.copy(
+                results = next,
+                lastBatchTicket = if (next.isEmpty()) null else state.lastBatchTicket,
+                lastBatchWasDryRun = if (next.isEmpty()) false else state.lastBatchWasDryRun,
+            )
+        }
+        showToast("已删除该条记录")
+    }
 
-    private fun persistSettings(s: SignUiSettings) {
-        prefs.edit()
-            .putInt(KEY_CONCURRENCY, s.concurrency)
-            .putLong(KEY_STAGGER_MS, s.staggerMs)
-            .putInt(KEY_MAX_ATTEMPTS, s.maxAttemptsPerStrategy)
-            .putBoolean(KEY_STOP_EXPIRED, s.stopWhenTicketExpired)
-            .putBoolean(KEY_DRY_RUN, s.dryRun)
-            .putBoolean(KEY_ONLY_ENABLED, s.onlyEnabled)
-            .apply()
+    fun deleteHistoryEntry(entryId: String) {
+        val current = _uiState.value.history
+        val next = current.filterNot { it.id == entryId }
+        if (next.size == current.size) return
+        _uiState.update { it.copy(history = next) }
+        historyStore.save(next)
+        showToast("已删除历史记录")
+    }
+
+    fun deleteHistoryEntries(entryIds: Set<String>) {
+        if (entryIds.isEmpty()) return
+        val current = _uiState.value.history
+        val next = current.filterNot { it.id in entryIds }
+        val removed = current.size - next.size
+        if (removed == 0) return
+        _uiState.update { it.copy(history = next) }
+        historyStore.save(next)
+        showToast("已删除 $removed 条历史记录")
+    }
+
+    fun clearHistory() {
+        if (_uiState.value.history.isEmpty()) return
+        _uiState.update { it.copy(history = emptyList()) }
+        historyStore.save(emptyList())
+        showToast("已清空历史记录")
+    }
+
+    fun exportCurrentBatch() {
+        val state = _uiState.value
+        if (state.results.isEmpty()) {
+            showToast("还没有可导出的签到结果", isError = true)
+            return
+        }
+        val ticketSummary = (state.lastBatchTicket ?: state.currentTicket)?.summary()
+        val batchDryRun = if (state.lastBatchTicket != null) state.lastBatchWasDryRun else state.dryRun
+        val batchResults = state.results
+
+        viewModelScope.launch {
+            val outcome = withContext(ioDispatcher) {
+                runCatching {
+                    ReportExporter.exportCurrentBatchToDir(
+                        reportsDir = reportsDirProvider(),
+                        ticketSummary = ticketSummary,
+                        dryRun = batchDryRun,
+                        results = batchResults,
+                    )
+                }
+            }
+            outcome.onSuccess { file ->
+                _uiState.update { it.copy(pendingShareFile = file) }
+            }.onFailure { err ->
+                showToast("导出失败：${err.message ?: err.javaClass.simpleName}", isError = true)
+            }
+        }
+    }
+
+    fun exportHistoryEntry(entry: CheckInHistoryEntry) {
+        viewModelScope.launch {
+            val outcome = withContext(ioDispatcher) {
+                runCatching {
+                    ReportExporter.exportHistoryEntryToDir(
+                        reportsDir = reportsDirProvider(),
+                        entry = entry,
+                    )
+                }
+            }
+            outcome.onSuccess { file ->
+                _uiState.update { it.copy(pendingShareFile = file) }
+            }.onFailure { err ->
+                showToast("导出失败：${err.message ?: err.javaClass.simpleName}", isError = true)
+            }
+        }
+    }
+
+    fun exportAllHistory() {
+        val entries = _uiState.value.history
+        if (entries.isEmpty()) {
+            showToast("暂无可导出的历史记录", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            val outcome = withContext(ioDispatcher) {
+                runCatching {
+                    ReportExporter.exportAllHistoryToDir(
+                        reportsDir = reportsDirProvider(),
+                        entries = entries,
+                    )
+                }
+            }
+            outcome.onSuccess { file ->
+                _uiState.update { it.copy(pendingShareFile = file) }
+            }.onFailure { err ->
+                showToast("导出失败：${err.message ?: err.javaClass.simpleName}", isError = true)
+            }
+        }
+    }
+
+    fun consumePendingShareFile() {
+        _uiState.update { it.copy(pendingShareFile = null) }
+    }
+
+    // ------------------------------------------------------------------ 全局顶部 Toast
+
+    fun showToast(
+        message: String,
+        isError: Boolean = false,
+        durationMs: Long? = null,
+    ) {
+        val effectiveDuration = (durationMs ?: if (isError) TOAST_DURATION_ERROR_MS else TOAST_DURATION_NORMAL_MS)
+            .coerceAtLeast(1_000L)
+        val id = toastSeq.incrementAndGet()
+        toastJob?.cancel()
+        _uiState.update {
+            it.copy(
+                toastMessage = message,
+                toastIsError = isError,
+                toastId = id,
+            )
+        }
+        toastJob = viewModelScope.launch {
+            delay(effectiveDuration)
+            _uiState.update { state ->
+                if (state.toastId == id) {
+                    state.copy(toastMessage = null, toastIsError = false)
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    fun dismissToast() {
+        toastJob?.cancel()
+        toastJob = null
+        _uiState.update { it.copy(toastMessage = null, toastIsError = false) }
+    }
+
+    // ------------------------------------------------------------------ 内部辅助
+
+    private fun applyAccountPoolSnapshot(latest: List<Account>) {
+        val enabledIds = latest.filter { it.enabled }.mapTo(HashSet()) { it.id }
+        val existingIds = latest.mapTo(HashSet()) { it.id }
+        _uiState.update { state ->
+            state.copy(
+                accounts = latest,
+                selectedAccountIds = state.selectedAccountIds.filterTo(LinkedHashSet()) { it in enabledIds },
+                verifyingAccountIds = state.verifyingAccountIds.filterTo(LinkedHashSet()) { it in existingIds },
+                scannerSessionSucceededAccountIds = state.scannerSessionSucceededAccountIds
+                    .filterTo(LinkedHashSet()) { it in existingIds },
+                scannerSessionTargetAccountIds = state.scannerSessionTargetAccountIds
+                    .filterTo(LinkedHashSet()) { it in existingIds },
+            )
+        }
+    }
+
+    private fun sanitizeAccount(account: Account): Account {
+        val (cleanedHost, detectedScheme) = CredentialSanitizer.cleanHost(account.host)
+        val effectiveHost = cleanedHost.ifEmpty { account.host.trim().lowercase() }
+        val effectiveScheme = (detectedScheme ?: account.scheme.trim().lowercase()).ifEmpty { "https" }
+        val cleanedBearer = account.bearer?.let { CredentialSanitizer.cleanBearer(it) }
+        val rawSession = account.sessionId.orEmpty()
+        val cleanedSession = rawSession.takeIf { it.isNotBlank() }?.let {
+            CredentialSanitizer.cleanCookieValue(it, key = "sessionid", allowBareValue = true)
+        }
+        val rawCsrf = account.csrfToken.orEmpty()
+        val cleanedCsrf = rawCsrf.takeIf { it.isNotBlank() }?.let {
+            CredentialSanitizer.cleanCookieValue(it, key = "csrftoken", allowBareValue = true)
+        } ?: rawSession.takeIf { it.isNotBlank() }?.let {
+            CredentialSanitizer.cleanCookieValue(it, key = "csrftoken", allowBareValue = false)
+        }
+        val cleanedLabel = account.label.trim().ifEmpty {
+            Edition.fromHost(effectiveHost, effectiveScheme).shortLabel
+        }
+        return account.copy(
+            id = account.id.trim().ifEmpty { randomId() },
+            label = cleanedLabel,
+            host = effectiveHost,
+            scheme = effectiveScheme,
+            bearer = cleanedBearer,
+            sessionId = cleanedSession,
+            csrfToken = cleanedCsrf,
+            createdAt = if (account.createdAt > 0L) account.createdAt else nowMillis(),
+            note = account.note.trim(),
+        )
+    }
+
+    private fun appendHistoryEntry(
+        ticket: QrTicket,
+        dryRun: Boolean,
+        results: List<SignResult>,
+    ) {
+        if (results.isEmpty()) return
+        val entry = CheckInHistoryEntry.from(
+            ticket = ticket,
+            dryRun = dryRun,
+            results = results,
+        )
+        var updatedHistory: List<CheckInHistoryEntry> = emptyList()
+        _uiState.update { state ->
+            val next = (listOf(entry) + state.history).take(MAX_HISTORY_ENTRIES)
+            updatedHistory = next
+            state.copy(history = next)
+        }
+        historyStore.save(updatedHistory)
+    }
+
+    private fun mergeRefreshedAccountIfNeeded(result: SignResult, snapshot: Account? = null) {
+        val refreshed = result.refreshedAccount
+        if (refreshed != null) {
+            val snapshotHadBearer = !snapshot?.bearer.isNullOrBlank()
+            val refreshedHasBearer = !refreshed.bearer.isNullOrBlank()
+            val staleBearerToClear = if (snapshotHadBearer && !refreshedHasBearer) snapshot?.bearer else null
+            accountStore.updateSessionPreservingEnabled(
+                updated = refreshed,
+                verifiedName = null,
+                clearingStaleBearer = staleBearerToClear,
+            )
+        }
+        if (result.state.isSuccessLike) {
+            val ts = if (result.timestampMs > 0L) result.timestampMs else nowMillis()
+            accountStore.recordLastOkAt(result.accountId, ts)
+        }
+    }
+
+    private fun upsertResultInList(list: List<SignResult>, result: SignResult): List<SignResult> {
+        val index = list.indexOfFirst { it.accountId == result.accountId }
+        return if (index >= 0) {
+            list.toMutableList().also { it[index] = result }
+        } else {
+            list + result
+        }
+    }
+
+    private fun upsertPartialResultLocked(result: SignResult) {
+        val index = activeRunPartialResults.indexOfFirst { it.accountId == result.accountId }
+        if (index >= 0) {
+            activeRunPartialResults[index] = result
+        } else {
+            activeRunPartialResults.add(result)
+        }
     }
 
     companion object {
-        private const val PREF_SETTINGS = "raincheck.settings"
-        private const val KEY_CONCURRENCY = "concurrency"
-        private const val KEY_STAGGER_MS = "stagger_ms"
-        private const val KEY_MAX_ATTEMPTS = "max_attempts"
-        private const val KEY_STOP_EXPIRED = "stop_when_expired"
-        private const val KEY_DRY_RUN = "dry_run"
-        private const val KEY_ONLY_ENABLED = "only_enabled"
-        private const val MAX_LOG_LINES = 200
+        const val MAX_HISTORY_ENTRIES = 200
+        const val TOAST_DURATION_NORMAL_MS = 2_800L
+        const val TOAST_DURATION_ERROR_MS = 4_500L
 
-        /** 剥离用户复制时常带的 `Bearer ` 前缀（忽略大小写与空白，同时拦截裸 `Bearer`）。 */
-        fun stripBearerPrefix(raw: String?): String? {
-            var s = raw?.trim().orEmpty()
-            while (
-                s.equals("bearer", ignoreCase = true) ||
-                (s.length > 6 && s.startsWith("bearer", ignoreCase = true) && s[6].isWhitespace())
-            ) {
-                s = s.substring(6).trim()
+        val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                require(modelClass.isAssignableFrom(RainCheckViewModel::class.java)) {
+                    "Unknown ViewModel class: ${modelClass.name}"
+                }
+                return RainCheckViewModel(RainCheckApp.get()) as T
             }
-            return s.takeIf { it.isNotEmpty() }
         }
     }
 }

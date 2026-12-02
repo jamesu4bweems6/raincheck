@@ -514,16 +514,19 @@ class SignInEngineTest {
         assertEquals("APP_SCAN_CHECKIN_WEB", resA.strategy)
         assertEquals("1827403873791691776", resA.lessonId)
         assertEquals(0, discoverCallsA, "Step 1 已取得 lessonId，不得发起 discover 请求")
-        assertEquals(3, seenA.size)
-        assertEquals("app", seenA[0].xClient)
-        assertEquals("web-sid-123", seenA[0].sessionHeader, "x-client: app 应同步携带 sessionid 请求头")
+        assertEquals(4, seenA.size)
+        assertEquals("/api/v3/mini-program/qr-code/verify", seenA[0].path)
+        assertEquals("miniprogram", seenA[0].xClient)
         assertEquals("98765", seenA[0].xUid)
         assertEquals("app", seenA[1].xClient)
-        assertEquals("web-sid-123", seenA[1].sessionHeader)
-        assertEquals("web", seenA[2].xClient, "Step 2 收到 50000 UNAUTHENTICATED 后应以 X-Client: web 重试")
-        assertNull(seenA[2].sessionHeader, "X-Client: web 重试不应附加 App 专用 sessionid 请求头")
-        assertNull(seenA[2].xUid, "X-Client: web 重试不应附加 App 专用 X-UID 请求头")
-        assertTrue(seenA[2].cookie?.contains("sessionid=web-sid-123") == true)
+        assertEquals("web-sid-123", seenA[1].sessionHeader, "x-client: app 应同步携带 sessionid 请求头")
+        assertEquals("98765", seenA[1].xUid)
+        assertEquals("app", seenA[2].xClient)
+        assertEquals("web-sid-123", seenA[2].sessionHeader)
+        assertEquals("web", seenA[3].xClient, "Step 2 收到 50000 UNAUTHENTICATED 后应以 X-Client: web 重试")
+        assertNull(seenA[3].sessionHeader, "X-Client: web 重试不应附加 App 专用 sessionid 请求头")
+        assertNull(seenA[3].xUid, "X-Client: web 重试不应附加 App 专用 X-UID 请求头")
+        assertTrue(seenA[3].cookie?.contains("sessionid=web-sid-123") == true)
 
         // 场景 B：Step 2b (X-Client: web, source=21) 仍返回 50000，回退到 LESSON_DESKTOP (X-Client: web, source=1) 复用 lessonId 成功
         val unknownUrlQr = "https://www.yuketang.cn/v/index/short-ticket/opaque-token"
@@ -564,5 +567,460 @@ class SignInEngineTest {
         }
         val resC = SignInEngine(api(engineC), profile).signIn(webCookieAccount, unknownTicket)
         assertEquals(SignState.AUTH_REQUIRED, resC.state)
+        assertEquals(50000, resC.businessCode)
+    }
+
+    @Test
+    fun `严格 JSON 布尔陷阱与严格字符串消息提取不将 false 误判为 code 0 或 msg`() = runTest {
+        val boolTrapEngine = simpleMock { 200 to """{"code":false,"msg":false,"data":0}""" }
+        val res = SignInEngine(api(boolTrapEngine), profile)
+            .signIn(account, QrParser.parse("lessonId=10", profile))
+        assertEquals(SignState.FAILED, res.state)
+        assertNull(res.businessCode)
+        assertFalse(res.message == "false", "boolean msg 不可隐式转为字符串 false")
+    }
+
+    @Test
+    fun `旧 Bearer 在 discover 与策略链 401 时回退纯 Cookie 并清理过期 Bearer`() = runTest {
+        // 1) discover 阶段 401 -> 纯 Cookie 重试 200 -> 后续 checkin 零 Authorization
+        val discoverAuths = mutableListOf<String?>()
+        val discoverUpdates = mutableListOf<Account>()
+        val discoverEngine = simpleMock { req ->
+            val auth = req.headers[HttpHeaders.Authorization]
+            discoverAuths += auth
+            if (auth != null) {
+                401 to """{"code":401,"msg":"登录已过期"}"""
+            } else if (req.url.encodedPath == "/api/v3/classroom/on-lesson-upcoming-exam") {
+                200 to """{"code":0,"data":{"lessonId":"9001","classroomId":"7001","courseName":"数据结构"}}"""
+            } else {
+                200 to """{"code":0,"msg":"签到成功"}"""
+            }
+        }
+        val staleAcc = account.copy(bearer = "stale-jwt", sessionId = "valid-sid", csrfToken = "valid-csrf")
+        val resDiscover = SignInEngine(api(discoverEngine), profile, onAccountUpdated = { discoverUpdates += it })
+            .signIn(staleAcc, QrParser.parse("c=d1&t=1763900000&s=sig1", profile))
+        assertEquals(SignState.SUCCESS, resDiscover.state)
+        assertEquals("9001", resDiscover.lessonId)
+        assertEquals(listOf("Bearer stale-jwt", null, null), discoverAuths)
+        assertNull(resDiscover.refreshedAccount?.bearer)
+        assertEquals("valid-sid", resDiscover.refreshedAccount?.sessionId)
+        assertTrue(discoverUpdates.any { it.bearer == null && it.sessionId == "valid-sid" })
+
+        // 2) 策略链阶段 code == 401 -> 纯 Cookie 重试成功并清理旧 Bearer
+        val strategyAuths = mutableListOf<String?>()
+        val strategyEngine = simpleMock { req ->
+            val auth = req.headers[HttpHeaders.Authorization]
+            strategyAuths += auth
+            if (auth != null) {
+                200 to """{"code":401,"msg":"expired"}"""
+            } else {
+                200 to """{"code":0,"msg":"签到成功"}"""
+            }
+        }
+        val resStrategy = SignInEngine(api(strategyEngine), profile)
+            .signIn(staleAcc, QrParser.parse("c=d2&t=1763900000&s=sig2&lessonId=8899", profile))
+        assertEquals(SignState.SUCCESS, resStrategy.state)
+        assertEquals(listOf("Bearer stale-jwt", null), strategyAuths)
+        assertNull(resStrategy.refreshedAccount?.bearer)
+        assertEquals("valid-sid", resStrategy.refreshedAccount?.sessionId)
+    }
+
+    @Test
+    fun `官方 APP_SCAN_CHECKIN 处理 login classroom 51203 50070 50019 及 v2 checkinWeb 回退`() = runTest {
+        val rawQr = "https://www.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?c=exp1&t=1763900000&s=sig1"
+        val ticket = QrParser.parse(rawQr, profile)
+
+        // 1) type=app_web_login 与 type=classroom -> NO_CONTEXT 且立即终止
+        val opaqueTicket = QrParser.parse("https://www.yuketang.cn/v/index/opaque-code", profile)
+        var loginCalls = 0
+        val loginRes = SignInEngine(
+            api(simpleMock {
+                loginCalls++
+                200 to """{"code":0,"data":{"type":"app_web_login","value":"scene-1"}}"""
+            }),
+            profile,
+        ).signIn(account, opaqueTicket)
+        assertEquals(1, loginCalls)
+        assertEquals(SignState.NO_CONTEXT, loginRes.state)
+        assertTrue(loginRes.message.contains("登录二维码"))
+
+        var clsCalls = 0
+        val clsRes = SignInEngine(
+            api(simpleMock {
+                clsCalls++
+                200 to """{"code":0,"data":{"type":"classroom","value":"889900"}}"""
+            }),
+            profile,
+        ).signIn(account, opaqueTicket)
+        assertEquals(1, clsCalls)
+        assertEquals(SignState.NO_CONTEXT, clsRes.state)
+        assertTrue(clsRes.message.contains("889900"))
+
+        // 2) 51203 过期立即终止
+        var calls51203 = 0
+        val res51203 = SignInEngine(
+            api(simpleMock {
+                calls51203++
+                200 to """{"code":51203,"msg":"动态二维码已过期，请重新扫码"}"""
+            }),
+            profile,
+        ).signIn(account, ticket)
+        assertEquals(1, calls51203)
+        assertEquals(SignState.TICKET_EXPIRED, res51203.state)
+        assertEquals(51203, res51203.businessCode)
+        assertTrue(res51203.diagnosticReason.contains("51203"))
+
+        // 3) Step 2 返回 50070 后全部兜底 404 HTML：绝不被 404/HTML 覆盖
+        val res50070 = SignInEngine(
+            api(mock { req ->
+                when {
+                    req.url.encodedPath == "/api/v3/app/scan" ->
+                        MockReply(200, """{"code":0,"data":{"type":"checkin","value":"1529274209982060032"}}""")
+                    req.url.encodedPath == "/api/v3/lesson/checkin" && bodyOf(req).contains("\"source\":21") ->
+                        MockReply(200, """{"code":50070,"msg":"DYNAMIC QR CHECK IN REFUSED"}""")
+                    else ->
+                        MockReply(404, "<!DOCTYPE html><html><head><title>404 Not Found</title></head><body>Not Found</body></html>", contentType = "text/html")
+                }
+            }),
+            profile,
+        ).signIn(account, ticket)
+        assertEquals(SignState.FAILED, res50070.state)
+        assertEquals("APP_SCAN_CHECKIN", res50070.strategy)
+        assertEquals(50070, res50070.businessCode)
+        assertTrue(res50070.message.contains("动态二维码校验未通过或课堂已结束"))
+        assertTrue(res50070.message.contains("DYNAMIC QR CHECK IN REFUSED"))
+
+        // 4) Step 2 返回 50019（未绑定学校身份），后续 405：归类 NO_CONTEXT 且不被 authKeywords/405 覆盖
+        val res50019 = SignInEngine(
+            api(mock { req ->
+                when {
+                    req.url.encodedPath == "/api/v3/app/scan" ->
+                        MockReply(200, """{"code":0,"data":{"type":"checkin","value":"1529274209982060032"}}""")
+                    req.url.encodedPath == "/api/v3/lesson/checkin" && bodyOf(req).contains("\"source\":21") ->
+                        MockReply(200, """{"code":50019,"msg":"school identity required"}""")
+                    else -> MockReply(405, "", contentType = "text/plain")
+                }
+            }),
+            profile,
+        ).signIn(account, ticket)
+        assertEquals(SignState.NO_CONTEXT, res50019.state)
+        assertEquals("APP_SCAN_CHECKIN", res50019.strategy)
+        assertEquals(50019, res50019.businessCode)
+        assertTrue(res50019.message.contains("账号未绑定学校身份"))
+
+        // 5) Step 2b 旧版 v2 短 lessonId（<= 11 位）在 checkinAppScan 失败后补充尝试 checkinWeb 成功
+        val seenPathsV2 = mutableListOf<String>()
+        val resV2 = SignInEngine(
+            api(simpleMock { req ->
+                seenPathsV2 += req.url.encodedPath
+                when (req.url.encodedPath) {
+                    "/api/v3/app/scan" -> 200 to """{"code":0,"data":{"type":"checkin","value":"123456789"}}"""
+                    "/api/v3/lesson/checkin" -> 200 to """{"code":40002,"msg":"仅支持 v2 签到"}"""
+                    "/api/lesson/web_check_in" -> 200 to """{"code":0,"msg":"v2 签到成功"}"""
+                    else -> 404 to """{"code":40400}"""
+                }
+            }),
+            profile,
+        ).signIn(account, ticket)
+        assertEquals(SignState.SUCCESS, resV2.state)
+        assertEquals("APP_SCAN_CHECKIN", resV2.strategy)
+        assertEquals(
+            listOf("/api/v3/mini-program/qr-code/verify", "/api/v3/app/scan", "/api/v3/lesson/checkin", "/api/lesson/web_check_in"),
+            seenPathsV2,
+        )
+    }
+
+    @Test
+    fun `HTTP 403 非鉴权业务拒绝与 HTTP 404 路由缺失守卫与 HTML script 防误判`() = runTest {
+        // 1) HTTP 403 非鉴权拒绝不中止回退；{"success": true} 识别为 SUCCESS
+        val seenSources = mutableListOf<String>()
+        val engine403 = simpleMock { req ->
+            val body = bodyOf(req)
+            seenSources += body
+            if (body.contains("\"source\":14")) {
+                403 to """{"code":40301,"msg":"当前来源不允许签到"}"""
+            } else {
+                200 to """{"success":true,"msg":"ok"}"""
+            }
+        }
+        val res403 = SignInEngine(api(engine403), profile)
+            .signIn(account, QrParser.parse("c=abc&t=1763900000&s=sig&lessonId=888", profile))
+        assertEquals(SignState.SUCCESS, res403.state)
+        assertEquals("DYN_TICKET_5", res403.strategy)
+        assertEquals(2, seenSources.size)
+
+        // 2) HTTP 404 "接口不存在" 不误判 TICKET_EXPIRED，继续回退 QR_URL_GET
+        val seenMethods = mutableListOf<String>()
+        val engine404 = simpleMock { req ->
+            val line = "${req.method.value} ${req.url.encodedPath}"
+            seenMethods += line
+            when {
+                req.url.encodedPath == "/api/v3/classroom/on-lesson-upcoming-exam" ->
+                    200 to """{"code":0,"data":{"onLessonClassrooms":[]}}"""
+                line == "POST /api/v3/custom/qr-fallback" ->
+                    404 to """{"code":40400,"msg":"接口不存在"}"""
+                line == "GET /api/v3/custom/qr-fallback" ->
+                    200 to """{"code":0,"msg":"GET 签到成功"}"""
+                else -> 404 to """{"code":40400,"msg":"接口不存在"}"""
+            }
+        }
+        val res404 = SignInEngine(api(engine404), profile).signIn(
+            account,
+            QrParser.parse("https://www.yuketang.cn/api/v3/custom/qr-fallback?c=c1&t=1763900000&s=s1", profile),
+        )
+        assertEquals(SignState.SUCCESS, res404.state)
+        assertEquals("QR_URL_GET", res404.strategy)
+        assertTrue(seenMethods.contains("POST /api/v3/custom/qr-fallback"))
+        assertTrue(seenMethods.contains("GET /api/v3/custom/qr-fallback"))
+
+        // 3) HTML 含 <script> token 不误判 AUTH_REQUIRED；CSRF 403 判 AUTH_REQUIRED
+        val classifier = SignInEngine(api(simpleMock { 200 to """{"code":0}""" }), profile)
+        val htmlWithToken = "<!DOCTYPE html><html><head><title>Service Error</title></head><body><script>const token='abc';</script></body></html>"
+        assertEquals(
+            SignState.FAILED,
+            classifier.classify(200, null, null, htmlWithToken, isHtmlBody = true),
+        )
+        assertEquals(
+            SignState.AUTH_REQUIRED,
+            classifier.classify(403, null, "CSRF verification failed", ""),
+        )
+        assertEquals(
+            SignState.AUTH_REQUIRED,
+            classifier.classify(200, 40100, "登陆失败，请重试", ""),
+        )
+    }
+
+    @Test
+    fun `HTML 诊断标题提取与同源 Referer 与平台域名不一致提示与动态码紧凑重试预算`() = runTest {
+        val directOrigins = mutableListOf<Pair<String?, String?>>()
+        val engine = mock { req ->
+            val host = req.url.host.lowercase()
+            if (host == "pro.yuketang.cn") {
+                directOrigins += (req.headers[HttpHeaders.Origin] to req.headers[HttpHeaders.Referrer])
+                MockReply(404, "", contentType = "text/plain")
+            } else if (req.url.encodedPath == "/api/v3/classroom/on-lesson-upcoming-exam") {
+                MockReply(200, """{"code":0,"data":{"onLessonClassrooms":[]}}""")
+            } else {
+                MockReply(
+                    502,
+                    "<!DOCTYPE html><html><head><title>Bad Gateway</title></head><body>Authorization: Bearer SECRET_SHOULD_REDACT</body></html>",
+                    contentType = "text/html; charset=utf-8",
+                )
+            }
+        }
+        val crossHostTicket = QrParser.parse(
+            "https://pro.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?c=cross1&t=1763900000&s=sig1",
+            profile,
+        )
+        val res = SignInEngine(api(engine), profile)
+            .signIn(account, crossHostTicket, SignOptions(maxAttemptsPerStrategy = 1, baseBackoffMs = 0))
+        assertTrue(res.state.isFailureLike)
+        assertFalse(res.message.contains("<!DOCTYPE html>"))
+        assertTrue(res.message.contains("Bad Gateway") || res.message.contains("HTML"))
+        assertTrue(res.message.contains("www.yuketang.cn"))
+        assertTrue(res.message.contains("pro.yuketang.cn"))
+        assertFalse(res.diagnosticReportText.contains("SECRET_SHOULD_REDACT"))
+        assertTrue(res.attempts.all { it.rawSnippet?.contains("SECRET_SHOULD_REDACT") != true })
+        assertTrue(directOrigins.isNotEmpty())
+        directOrigins.forEach { (origin, referer) ->
+            assertEquals("https://pro.yuketang.cn", origin)
+            assertEquals("https://pro.yuketang.cn/v2/web/index", referer)
+        }
+
+        // 动态码紧凑重试预算：maxAttemptsPerStrategy=5 时最多只发 2 次，且不对 429 重试
+        var calls503Dyn = 0
+        val dyn503 = SignInEngine(
+            api(simpleMock {
+                calls503Dyn++
+                503 to """{"code":50300,"msg":"繁忙"}"""
+            }),
+            profile,
+        ).signIn(
+            account,
+            QrParser.parse("c=a&t=1763900000&s=sig&lessonId=1", profile),
+            SignOptions(strategyIds = listOf("DYN_TICKET_14"), maxAttemptsPerStrategy = 5, baseBackoffMs = 0),
+        )
+        assertEquals(SignState.ERROR, dyn503.state)
+        assertEquals(2, calls503Dyn, "动态码单策略最多重试 2 次")
+
+        var calls429Dyn = 0
+        SignInEngine(
+            api(simpleMock {
+                calls429Dyn++
+                429 to """{"code":42900,"msg":"rate limited"}"""
+            }),
+            profile,
+        ).signIn(
+            account,
+            QrParser.parse("c=a&t=1763900000&s=sig&lessonId=1", profile),
+            SignOptions(strategyIds = listOf("DYN_TICKET_14"), maxAttemptsPerStrategy = 5, baseBackoffMs = 0),
+        )
+        assertEquals(1, calls429Dyn, "动态码不对 429 做慢速重试")
+    }
+
+    @Test
+    fun `discover 成功但全部策略网络异常及局部拦截时判 ERROR 且 signInAll 支持实时 onProgress`() = runTest {
+        val netEngine = MockEngine { req ->
+            if (req.url.encodedPath == "/api/v3/classroom/on-lesson-upcoming-exam") {
+                respond(
+                    content = ByteReadChannel("""{"code":0,"data":{"onLessonClassrooms":[{"lessonId":"555","classroomId":"666","courseName":"概率论"}]}}"""),
+                    status = HttpStatusCode.OK,
+                    headers = HeadersBuilder().apply { append(HttpHeaders.ContentType, "application/json") }.build(),
+                )
+            } else {
+                throw RuntimeException("connection lost")
+            }
+        }
+        val resNet = SignInEngine(api(netEngine), profile).signIn(
+            account,
+            QrParser.parse("https://evil.example/steal?c=netfail&t=1763900000&s=sig", profile),
+            SignOptions(maxAttemptsPerStrategy = 1, baseBackoffMs = 0),
+        )
+        assertEquals(SignState.ERROR, resNet.state)
+        assertTrue(resNet.attempts.any { it.strategy == "DISCOVER_ACTIVE_LESSON" && it.httpStatus == 200 })
+        assertTrue(resNet.attempts.any { it.strategy == "QR_URL_POST" && it.httpStatus == null })
+
+        // signInAll onProgress 实时回调与禁用账号跳过
+        val progressIds = mutableListOf<String>()
+        val okEngine = simpleMock { 200 to """{"code":0,"msg":"签到成功"}""" }
+        val batchAccounts = listOf(
+            account.copy(id = "a1", label = "账号1", enabled = true),
+            account.copy(id = "a-off", label = "停用", enabled = false),
+            account.copy(id = "a2", label = "账号2", enabled = true),
+            account.copy(id = "a3", label = "账号3", enabled = true),
+        )
+        val report = SignInEngine(api(okEngine), profile).signInAll(
+            accounts = batchAccounts,
+            ticket = QrParser.parse("lessonId=88", profile),
+            options = SignOptions(concurrency = 2, staggerMs = 1),
+            onProgress = { partial -> progressIds += partial.accountId },
+        )
+        assertEquals(listOf("a1", "a2", "a3"), report.results.map { it.accountId })
+        assertEquals(setOf("a1", "a2", "a3"), progressIds.toSet())
+    }
+
+    @Test
+    fun `动态二维码两步核验 QR_VERIFY_CHECKIN 支持 miniprogram 与 Web 会话自动回退`() = runTest {
+        val rawQr = "https://www.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?c=d_FpYklkhcHm55cauI5vG0r6Lz5vWU0EhJwkzZX_jJE&t=1796192973993&s=6518B77991C275AD&v=2"
+        val ticket = QrParser.parse(rawQr, profile)
+        assertEquals(TicketKind.DYNAMIC_CHECKIN, ticket.kind)
+
+        data class CapturedVerify(
+            val path: String,
+            val xClient: String?,
+            val xUid: String?,
+            val auth: String?,
+            val body: String,
+        )
+
+        // 1) 实网 HAR 捕获链路：qr-code/verify -> source=1 + 8 位短效 ticket -> 成功
+        val seen1 = mutableListOf<CapturedVerify>()
+        val mpAccount = Account(
+            id = "mp-1",
+            label = "小程序账号",
+            host = "www.yuketang.cn",
+            scheme = "https",
+            bearer = "mp-jwt-tok",
+            userId = "94878501",
+        )
+        val engine1 = mock { req ->
+            val path = req.url.encodedPath
+            val xClient = req.headers["X-Client"] ?: req.headers["x-client"]
+            val body = bodyOf(req)
+            seen1 += CapturedVerify(path, xClient, req.headers["X-UID"], req.headers[HttpHeaders.Authorization], body)
+            when {
+                path == "/api/v3/mini-program/qr-code/verify" ->
+                    MockReply(200, """{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600","role":5,"ticket":"d4dfdeb3"}}""")
+                path == "/api/v3/lesson/checkin" &&
+                    body.contains("\"source\":1") &&
+                    body.contains("\"lessonId\":\"1831702775856601600\"") &&
+                    body.contains("\"ticket\":\"d4dfdeb3\"") ->
+                    MockReply(200, """{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600"}}""")
+                else -> MockReply(200, """{"code":50070,"msg":"DYNAMIC_QR_CHECK_IN_REFUSED","data":null}""")
+            }
+        }
+        val res1 = SignInEngine(api(engine1), profile).signIn(mpAccount, ticket)
+        assertEquals(SignState.SUCCESS, res1.state)
+        assertEquals(SignInEngine.QR_VERIFY_STRATEGY_ID, res1.strategy)
+        assertEquals("1831702775856601600", res1.lessonId)
+        assertEquals(listOf("/api/v3/mini-program/qr-code/verify", "/api/v3/lesson/checkin"), seen1.map { it.path })
+        assertEquals("miniprogram", seen1[0].xClient)
+        assertEquals("94878501", seen1[0].xUid)
+        assertTrue(seen1[0].body.contains("\"qrContent\":\"$rawQr\""))
+        assertTrue(Regex("\"qrTime\":\\d{13}").containsMatchIn(seen1[0].body), "qrTime 必须为 13 位整数时间戳: ${seen1[0].body}")
+
+        // 2) 复现真实日志故障：Web 登录账号（含过期 Bearer）在 miniprogram 下 checkin 返回 50000 UNAUTHENTICATED，
+        //    自动携同短效 ticket 切换 X-Client: web（并清理过期 Bearer）完成签到
+        val webDual = Account(
+            id = "web-dual",
+            label = "Web含旧Bearer",
+            host = "www.yuketang.cn",
+            scheme = "https",
+            bearer = "stale-jwt",
+            sessionId = "web-sid-live",
+            csrfToken = "web-csrf-live",
+            userId = "94878501",
+        )
+        val engine2 = mock { req ->
+            val path = req.url.encodedPath
+            val xClient = req.headers["X-Client"] ?: req.headers["x-client"]
+            val auth = req.headers[HttpHeaders.Authorization]
+            val body = bodyOf(req)
+            when {
+                path == "/api/v3/mini-program/qr-code/verify" ->
+                    MockReply(200, """{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600","role":5,"ticket":"a1b2c3d4"}}""")
+                path == "/api/v3/lesson/checkin" && !xClient.equals("web", ignoreCase = true) ->
+                    MockReply(200, """{"code":50000,"msg":"UNAUTHENTICATED","data":""}""")
+                path == "/api/v3/lesson/checkin" && auth != null ->
+                    MockReply(200, """{"code":50000,"msg":"UNAUTHENTICATED","data":""}""")
+                path == "/api/v3/lesson/checkin" && body.contains("\"source\":1") && body.contains("\"ticket\":\"a1b2c3d4\"") ->
+                    MockReply(200, """{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600"}}""")
+                else -> MockReply(200, """{"code":50070,"msg":"DYNAMIC_QR_CHECK_IN_REFUSED","data":null}""")
+            }
+        }
+        val res2 = SignInEngine(api(engine2), profile).signIn(webDual, ticket)
+        assertEquals(SignState.SUCCESS, res2.state)
+        assertEquals(SignInEngine.QR_VERIFY_WEB_STRATEGY_ID, res2.strategy)
+        assertNull(res2.refreshedAccount?.bearer)
+        assertEquals("web-sid-live", res2.refreshedAccount?.sessionId)
+
+        // 3) qr-code/verify 本身在 miniprogram 下返回 50000，Step 1 切 X-Client: web 成功后 Step 2 直接走 X-Client: web
+        val seen3 = mutableListOf<String>()
+        val webOnly = Account(
+            id = "web-only",
+            label = "纯Web账号",
+            host = "www.yuketang.cn",
+            scheme = "https",
+            sessionId = "web-sid-only",
+            csrfToken = "web-csrf-only",
+            userId = "94878501",
+        )
+        val engine3 = mock { req ->
+            val path = req.url.encodedPath
+            val xClient = req.headers["X-Client"] ?: req.headers["x-client"]
+            val body = bodyOf(req)
+            seen3 += "$path|$xClient"
+            if (!xClient.equals("web", ignoreCase = true)) {
+                return@mock MockReply(200, """{"code":50000,"msg":"UNAUTHENTICATED","data":""}""")
+            }
+            when {
+                path == "/api/v3/mini-program/qr-code/verify" ->
+                    MockReply(200, """{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600","role":5,"ticket":"f0e1d2c3"}}""")
+                path == "/api/v3/lesson/checkin" && body.contains("\"source\":1") && body.contains("\"ticket\":\"f0e1d2c3\"") ->
+                    MockReply(200, """{"code":0,"msg":"OK","data":{"lessonId":"1831702775856601600"}}""")
+                else -> MockReply(200, """{"code":50070,"msg":"DYNAMIC_QR_CHECK_IN_REFUSED","data":null}""")
+            }
+        }
+        val res3 = SignInEngine(api(engine3), profile).signIn(webOnly, ticket)
+        assertEquals(SignState.SUCCESS, res3.state)
+        assertEquals(SignInEngine.QR_VERIFY_WEB_STRATEGY_ID, res3.strategy)
+        assertEquals(
+            listOf(
+                "/api/v3/mini-program/qr-code/verify|miniprogram",
+                "/api/v3/mini-program/qr-code/verify|web",
+                "/api/v3/lesson/checkin|web",
+            ),
+            seen3,
+        )
     }
 }

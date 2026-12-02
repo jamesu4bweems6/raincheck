@@ -184,4 +184,80 @@ class QrParserTest {
         assertNotNull(Edition.presets.firstOrNull { it.id == "tsinghua" && it.host == "pro.yuketang.cn" })
         assertNotNull(Edition.presets.firstOrNull { it.id == "xuetangx" && it.host == "www.xuetangx.com" })
     }
+
+    @Test
+    fun `checkinId 别名与 issuedAtEpochSeconds 秒级毫秒级兼容`() {
+        val ticket1 = QrParser.parse(
+            "https://www.yuketang.cn/api/v3/lesson/checkin?c=tk01&t=1763900000&s=sig1&lessonId=101&classroomId=202&checkinId=303",
+            realProfile,
+        )
+        assertEquals(TicketKind.DYNAMIC_CHECKIN, ticket1.kind)
+        assertEquals("101", ticket1.lessonId)
+        assertEquals("202", ticket1.classroomId)
+        assertEquals("303", ticket1.checkinId)
+        assertEquals(1_763_900_000.0, ticket1.issuedAtEpochSeconds)
+
+        val ticket2 = QrParser.parse(
+            "https://pro.yuketang.cn/api/v3/lesson/checkin?c=tk02&t=1763900000500&s=sig2&sign_id=404&lesson_id=505",
+            realProfile,
+        )
+        assertEquals(TicketKind.DYNAMIC_CHECKIN, ticket2.kind)
+        assertEquals("404", ticket2.checkinId)
+        assertEquals("505", ticket2.lessonId)
+        val epoch2 = assertNotNull(ticket2.issuedAtEpochSeconds)
+        assertTrue(kotlin.math.abs(epoch2 - 1_763_900_000.5) < 0.001)
+    }
+
+    @Test
+    fun `校园子域白名单与 Base64 加号保留与 dynamic-qr-code 及防误判 LOGIN`() {
+        val prodAccount = Account(id = "a1", label = "学生", host = "www.yuketang.cn", scheme = "https", bearer = "tok")
+
+        // 校园子域 *.yuketang.cn / *.ykt.io 放行与严防伪造/降级
+        assertTrue(realProfile.isAllowedQrUrl("https://sub.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?c=1&t=2&s=3", prodAccount))
+        assertTrue(realProfile.isAllowedQrUrl("https://campus.ykt.io/api/v3/lesson/checkin?c=1", prodAccount))
+        assertTrue(realProfile.isHostAllowlisted("sub.yuketang.cn"))
+        assertTrue(realProfile.isHostAllowlisted("campus.ykt.io"))
+        assertTrue(QrParser.isHostAllowlisted("www.yuketang.cn", realProfile))
+        assertFalse(realProfile.isHostAllowlisted("evil.example"))
+        assertFalse(realProfile.isAllowedQrUrl("http://sub.yuketang.cn/api/v3/lesson/checkin?c=1", prodAccount))
+        assertFalse(realProfile.isAllowedQrUrl("https://sub.yuketang.cn:8443/api/v3/lesson/checkin?c=1", prodAccount))
+        assertFalse(realProfile.isAllowedQrUrl("https://evilyuketang.cn/api/v3/lesson/checkin?c=1", prodAccount))
+
+        // Base64 字面量 '+' 保留
+        val base64Ticket = QrParser.parse(
+            "https://sub.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?c=AbC+123/4==&t=1763900000&s=XyZ+987=",
+            realProfile,
+        )
+        assertEquals(TicketKind.DYNAMIC_CHECKIN, base64Ticket.kind)
+        assertEquals("sub.yuketang.cn", base64Ticket.host)
+        assertEquals("AbC+123/4==", base64Ticket.dynamicCode)
+        assertEquals("XyZ+987=", base64Ticket.signature)
+
+        // 雨课堂域名下非 c/t/s 的 dynamic-qr-code 识别为 DYNAMIC_CHECKIN，非雨课堂域名不误判
+        val variantDyn = QrParser.parse(
+            "https://www.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?code=opaque123",
+            realProfile,
+        )
+        assertEquals(TicketKind.DYNAMIC_CHECKIN, variantDyn.kind)
+
+        val evilDyn = QrParser.parse(
+            "https://evil.example/api/v3/lesson/check-in/dynamic-qr-code?code=opaque123",
+            realProfile,
+        )
+        assertEquals(TicketKind.UNKNOWN, evilDyn.kind)
+
+        // 含 qrcode / scan 的签到路径绝不被 loginPathHints 误判为 LOGIN
+        val qrCheckIn = QrParser.parse(
+            "https://www.yuketang.cn/v/index/qrcode/check-in?code=xyz",
+            realProfile,
+        )
+        assertEquals(TicketKind.DYNAMIC_CHECKIN, qrCheckIn.kind)
+
+        val scanCheckIn = QrParser.parse(
+            "https://www.yuketang.cn/v/index/scan/checkin?lessonId=12345",
+            realProfile,
+        )
+        assertEquals(TicketKind.LESSON_ONLY, scanCheckIn.kind)
+        assertEquals("12345", scanCheckIn.lessonId)
+    }
 }

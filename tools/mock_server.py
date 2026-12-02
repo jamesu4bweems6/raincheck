@@ -100,6 +100,7 @@ class World:
         self.sms_codes: dict[str, dict[str, Any]] = {}      # mobile -> sms code state
         self.attendance: dict[str, dict[str, Any]] = {}     # uid -> record
         self.scanned_authorizations: dict[tuple[str, str], float] = {}  # (uid, lessonId) -> expire_ts
+        self.verified_tickets: dict[str, dict[str, Any]] = {}  # server_ticket -> {lessonId, uid, issued, ttl}
 
         self.requests: list[dict[str, Any]] = []
         self.total_requests = 0
@@ -420,6 +421,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._login_poll(body)
             if path == "/api/v3/user/login/login-with-code":
                 return self._login_code(body)
+            if path == "/api/v3/mini-program/qr-code/verify":
+                return self._qr_code_verify(body)
             if path == "/api/v3/app/scan":
                 return self._app_scan(body)
             if path == "/api/v3/lesson/checkin":
@@ -744,6 +747,64 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ 签到
 
+    def _qr_code_verify(self, body: dict[str, Any]) -> None:
+        """实网抓包实证动态二维码核验第一步：POST /api/v3/mini-program/qr-code/verify。"""
+        user, _, err, status = self._authenticate(require_csrf=True)
+        if user is None:
+            return self._fail(40100 if status == 401 else 40301, err or "未登录", status=status)
+
+        raw_qr = str(body.get("qrContent") or "").strip()
+        if not raw_qr:
+            return self._fail(51203, "二维码内容为空")
+        qr_time = body.get("qrTime")
+        if not isinstance(qr_time, int) or isinstance(qr_time, bool) or qr_time <= 0:
+            return self._fail(40006, "qrTime 必须为正整数毫秒时间戳", status=400)
+
+        parsed = urlparse(raw_qr) if "://" in raw_qr else urlparse(f"https://mock.local/?{raw_qr.lstrip('?&')}")
+        qs = parse_qs(parsed.query)
+        ticket_code = (qs.get("c") or [""])[0].strip()
+        ts_val = (qs.get("t") or [""])[0].strip()
+        sig_val = (qs.get("s") or [""])[0].strip()
+        lesson_param = (qs.get("lessonId") or qs.get("lesson_id") or qs.get("lid") or [""])[0].strip()
+
+        resolved_lesson = ""
+        if ticket_code:
+            ticket = WORLD.tickets.get(ticket_code)
+            if ticket is None:
+                if "expired" in ticket_code.lower():
+                    return self._fail(51203, "二维码已过期")
+                if WORLD.require_ticket:
+                    return self._fail(51203, "动态二维码无效或已过期")
+                resolved_lesson = lesson_param or WORLD.lesson_id
+            else:
+                if time.time() - float(ticket["issued"]) > float(ticket["ttl"]):
+                    return self._fail(51203, "二维码已过期")
+                if (ts_val and ts_val != ticket["t"]) or (sig_val and sig_val != ticket["s"]):
+                    return self._fail(51203, "动态二维码签名校验失败")
+                if WORLD.require_ticket and (ts_val != ticket["t"] or sig_val != ticket["s"]):
+                    return self._fail(51203, "动态二维码签名校验失败")
+                resolved_lesson = str(ticket["lessonId"])
+        else:
+            return self._fail(51203, "无效的动态二维码")
+
+        server_ticket = uuid.uuid4().hex[:8]
+        WORLD.verified_tickets[server_ticket] = {
+            "lessonId": resolved_lesson,
+            "uid": user["id"],
+            "issued": time.time(),
+            "ttl": 30.0,
+        }
+        refresh_headers = WORLD.issue_refreshed_session(user) if WORLD.refresh_session else None
+        return self._ok(
+            {
+                "lessonId": resolved_lesson,
+                "role": 5,
+                "ticket": server_ticket,
+            },
+            msg="OK",
+            headers=refresh_headers,
+        )
+
     def _app_scan(self, body: dict[str, Any]) -> None:
         """官方 IPA 1.3.6 扫码第一步：POST /api/v3/app/scan {"url": rawQr} -> ScanBean。"""
         user, _, err, status = self._authenticate(require_csrf=True)
@@ -868,8 +929,15 @@ class Handler(BaseHTTPRequestHandler):
         join_if_not_in = bool(body.get("joinIfNotIn", False))
         scan_auth_exp = WORLD.scanned_authorizations.get((user["id"], lesson_id), 0.0)
         has_valid_app_scan = source == 21 and scan_auth_exp >= time.time()
+        verified_rec = WORLD.verified_tickets.get(ticket_code) if ticket_code else None
+        has_valid_verified_ticket = (
+            source == 1
+            and verified_rec is not None
+            and str(verified_rec.get("lessonId") or "") == lesson_id
+            and (time.time() - float(verified_rec.get("issued") or 0.0)) <= float(verified_rec.get("ttl") or 30.0)
+        )
 
-        if WORLD.require_ticket and not has_valid_app_scan:
+        if WORLD.require_ticket and not has_valid_app_scan and not has_valid_verified_ticket:
             if source == 21:
                 WORLD.checkin_stats["rejected"] += 1
                 return self._fail(50070, "DYNAMIC QR CHECK IN REFUSED")
@@ -905,7 +973,11 @@ class Handler(BaseHTTPRequestHandler):
             "user": user["id"],
             "name": user["name"],
             "at": time.time(),
-            "via": "app_scan" if has_valid_app_scan else ("ticket" if ticket_code else "lesson"),
+            "via": (
+                "qr_verify"
+                if has_valid_verified_ticket
+                else ("app_scan" if has_valid_app_scan else ("ticket" if ticket_code else "lesson"))
+            ),
             "source": source,
             "joinIfNotIn": join_if_not_in,
             "authMode": auth_mode,

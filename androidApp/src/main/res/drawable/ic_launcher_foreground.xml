@@ -1,36 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Translucent frosted card container -->
+    <!-- Subtle circular glass medallion matching iOS AppIcon-Light -->
     <path
-        android:fillAlpha="0.20"
         android:fillColor="#FFFFFFFF"
-        android:pathData="M30,24h48a10,10 0 0,1 10,10v40a10,10 0 0,1 -10,10h-48a10,10 0 0,1 -10,-10v-40a10,10 0 0,1 10,-10z"
-        android:strokeAlpha="0.72"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeWidth="2" />
-    <!-- QR finder corners -->
+        android:pathData="M54,22a32,32 0 1,0 0,64a32,32 0 1,0 0,-64z"
+        android:strokeColor="#14000000"
+        android:strokeWidth="0.8" />
+    <!-- Cool-blue raindrop matching iOS AppIcon -->
     <path
-        android:fillColor="#FFF0FDFA"
-        android:pathData="M32,33h13v13h-13zM36,37v5h5v-5z" />
-    <path
-        android:fillColor="#FFF0FDFA"
-        android:pathData="M63,33h13v13h-13zM67,37v5h5v-5z" />
-    <path
-        android:fillColor="#FFF0FDFA"
-        android:pathData="M32,62h13v13h-13zM36,66v5h5v-5z" />
-    <!-- Checkmark accent badge -->
-    <path
-        android:fillColor="#FF2DD4BF"
-        android:pathData="M56,55h20a4,4 0 0,1 4,4v16a4,4 0 0,1 -4,4h-20a4,4 0 0,1 -4,-4v-16a4,4 0 0,1 4,-4z" />
+        android:pathData="M54,29.5C55.6,29.5 56.8,30.8 58.6,33.4C65.2,43.0 73.5,52.8 73.5,61.2C73.5,71.2 64.8,78.5 54,78.5C43.2,78.5 34.5,71.2 34.5,61.2C34.5,52.8 42.8,43.0 49.4,33.4C51.2,30.8 52.4,29.5 54,29.5Z"
+        android:strokeColor="#2EFFFFFF"
+        android:strokeWidth="0.9">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="54"
+                android:endY="78.5"
+                android:startX="54"
+                android:startY="29.5"
+                android:type="linear">
+                <item android:color="#FF3B82F6" android:offset="0.0" />
+                <item android:color="#FF256CE0" android:offset="0.55" />
+                <item android:color="#FF1C63C7" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Crisp bold white rounded checkmark -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M59,67.5l5,5l11,-11"
-        android:strokeColor="#FF052026"
+        android:pathData="M44.5,60.2L51.0,66.7L64.2,53.5"
+        android:strokeColor="#FFFFFFFF"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="3.6" />
+        android:strokeWidth="5.2" />
 </vector>

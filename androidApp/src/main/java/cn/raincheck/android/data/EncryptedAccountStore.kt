@@ -21,6 +21,197 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
+ * Android 账号仓库统一契约（生产使用 [EncryptedAccountStore]，JVM 单元测试使用 [InMemoryAccountStore]）。
+ *
+ * 线程安全契约：全部读写、删除、启停与会话回填操作均需原子且互斥执行。
+ */
+interface AccountStoring : AccountRepository {
+    val accountsFlow: StateFlow<List<Account>>
+    val storageError: StateFlow<String?>
+
+    override fun load(): List<Account>
+    override fun save(accounts: List<Account>)
+    override fun upsert(account: Account)
+    override fun remove(id: String)
+
+    /** 删除账号便捷别名（等同 [remove]）。 */
+    fun delete(id: String) = remove(id)
+
+    /** 原子更新指定账号的 [Account.enabled] 开关；账号不存在时返回 `null`。 */
+    fun setEnabled(id: String, enabled: Boolean): Account?
+
+    /**
+     * 安全合并服务端返回的会话凭据与用户画像：
+     * 1) 若账号在并发期间已被用户删除，绝不“复活”该账号；
+     * 2) 严格保留账号库中原有的 [Account.enabled]、自定义 [Account.label] 与 [Account.note]；
+     * 3) 当 [clearingStaleBearer] 非空、等于现有 `bearer` 且存在有效 `sessionId` 时，真正清空过期 `bearer = null`；
+     * 4) 仅当 [verifiedName] 非空且 `Account.isPlaceholderLabel(existing.label)` 为 `true` 时，安全升级标签；
+     * 5) [Account.lastOkAt] 严格单调递增，永不回退。
+     */
+    fun updateSessionPreservingEnabled(
+        updated: Account,
+        verifiedName: String? = null,
+        clearingStaleBearer: String? = null,
+    ): Account?
+
+    /** 单调递增记录账号最近一次签到/校验成功时间戳。 */
+    fun recordLastOkAt(id: String, timestampMs: Long): Account?
+
+    fun dismissStorageError()
+}
+
+/**
+ * 生产与内存仓库共用的安全回填合并纯函数（与 iOS `AppStore.applyRefreshedFields` 100% 对齐）。
+ */
+internal fun mergeAccountSessionFields(
+    existing: Account,
+    updated: Account,
+    verifiedName: String? = null,
+    clearingStaleBearer: String? = null,
+): Account {
+    val nextSessionId = updated.sessionId
+        ?.takeIf { it.isNotBlank() }
+        ?: existing.sessionId
+    val hasValidSession = !nextSessionId.isNullOrBlank()
+
+    val refreshedBearer = updated.bearer?.takeIf { it.isNotBlank() }
+    val nextBearer = when {
+        refreshedBearer != null -> refreshedBearer
+        clearingStaleBearer != null && existing.bearer == clearingStaleBearer && hasValidSession -> null
+        else -> existing.bearer
+    }
+
+    val nextCsrfToken = updated.csrfToken
+        ?.takeIf { it.isNotBlank() }
+        ?: existing.csrfToken
+
+    val nextUserId = updated.userId
+        ?.takeIf { it.isNotBlank() }
+        ?: existing.userId
+
+    val trimmedVerifiedName = verifiedName?.trim()?.takeIf { it.isNotEmpty() }
+    val nextLabel = if (
+        trimmedVerifiedName != null &&
+        Account.isPlaceholderLabel(existing.label) &&
+        existing.label != trimmedVerifiedName
+    ) {
+        trimmedVerifiedName
+    } else {
+        existing.label
+    }
+
+    val existingLastOk = existing.lastOkAt ?: 0L
+    val incomingLastOk = updated.lastOkAt
+    val nextLastOkAt = if (incomingLastOk != null && incomingLastOk > existingLastOk) {
+        incomingLastOk
+    } else {
+        existing.lastOkAt
+    }
+
+    return existing.copy(
+        label = nextLabel,
+        bearer = nextBearer,
+        sessionId = nextSessionId,
+        csrfToken = nextCsrfToken,
+        lastOkAt = nextLastOkAt,
+        userId = nextUserId,
+        enabled = existing.enabled,
+    )
+}
+
+/**
+ * 纯内存线程安全账号仓库（供 JVM 单元测试与 Compose 预览使用，零 Android Keystore 依赖）。
+ */
+class InMemoryAccountStore(
+    initial: List<Account> = emptyList(),
+) : AccountStoring {
+
+    private val lock = Any()
+    private val _accounts = MutableStateFlow(initial.toList())
+    override val accountsFlow: StateFlow<List<Account>> = _accounts.asStateFlow()
+
+    private val _storageError = MutableStateFlow<String?>(null)
+    override val storageError: StateFlow<String?> = _storageError.asStateFlow()
+
+    override fun load(): List<Account> = synchronized(lock) {
+        _accounts.value
+    }
+
+    override fun save(accounts: List<Account>) {
+        synchronized(lock) {
+            _accounts.value = accounts.toList()
+            _storageError.value = null
+        }
+    }
+
+    override fun upsert(account: Account) {
+        synchronized(lock) {
+            val list = _accounts.value.toMutableList()
+            val index = list.indexOfFirst { it.id == account.id }
+            if (index >= 0) list[index] = account else list.add(account)
+            _accounts.value = list
+            _storageError.value = null
+        }
+    }
+
+    override fun remove(id: String) {
+        synchronized(lock) {
+            val next = _accounts.value.filterNot { it.id == id }
+            _accounts.value = next
+            _storageError.value = null
+        }
+    }
+
+    override fun setEnabled(id: String, enabled: Boolean): Account? = synchronized(lock) {
+        val list = _accounts.value.toMutableList()
+        val index = list.indexOfFirst { it.id == id }
+        if (index < 0) return null
+        val updated = list[index].copy(enabled = enabled)
+        list[index] = updated
+        _accounts.value = list
+        _storageError.value = null
+        updated
+    }
+
+    override fun updateSessionPreservingEnabled(
+        updated: Account,
+        verifiedName: String?,
+        clearingStaleBearer: String?,
+    ): Account? = synchronized(lock) {
+        val list = _accounts.value.toMutableList()
+        val index = list.indexOfFirst { it.id == updated.id }
+        if (index < 0) return null
+        val existing = list[index]
+        val merged = mergeAccountSessionFields(
+            existing = existing,
+            updated = updated,
+            verifiedName = verifiedName,
+            clearingStaleBearer = clearingStaleBearer,
+        )
+        if (merged == existing) return existing
+        list[index] = merged
+        _accounts.value = list
+        merged
+    }
+
+    override fun recordLastOkAt(id: String, timestampMs: Long): Account? = synchronized(lock) {
+        val list = _accounts.value.toMutableList()
+        val index = list.indexOfFirst { it.id == id }
+        if (index < 0) return null
+        val existing = list[index]
+        if (timestampMs <= (existing.lastOkAt ?: 0L)) return existing
+        val updated = existing.copy(lastOkAt = timestampMs)
+        list[index] = updated
+        _accounts.value = list
+        updated
+    }
+
+    override fun dismissStorageError() {
+        _storageError.value = null
+    }
+}
+
+/**
  * 基于 Android Keystore (AES-256-GCM) 与原子文件替换的加密账号仓库。
  *
  * 安全设计：
@@ -30,7 +221,7 @@ import javax.crypto.spec.GCMParameterSpec
  * - 解析或解密失败时保留损坏备份文件并通过 [storageError] 上报，绝不静默清空用户账号；
  * - 首次启动自动迁移旧版明文 `raincheck.accounts` SharedPreferences 并彻底擦除旧明文。
  */
-class EncryptedAccountStore(context: Context) : AccountRepository {
+class EncryptedAccountStore(context: Context) : AccountStoring {
 
     private val appContext = context.applicationContext
     private val secureDir = File(appContext.filesDir, SECURE_DIR)
@@ -47,10 +238,10 @@ class EncryptedAccountStore(context: Context) : AccountRepository {
     private val lock = Any()
 
     private val _accounts = MutableStateFlow<List<Account>>(emptyList())
-    val accountsFlow: StateFlow<List<Account>> = _accounts.asStateFlow()
+    override val accountsFlow: StateFlow<List<Account>> = _accounts.asStateFlow()
 
     private val _storageError = MutableStateFlow<String?>(null)
-    val storageError: StateFlow<String?> = _storageError.asStateFlow()
+    override val storageError: StateFlow<String?> = _storageError.asStateFlow()
 
     init {
         synchronized(lock) {
@@ -67,8 +258,9 @@ class EncryptedAccountStore(context: Context) : AccountRepository {
 
     override fun save(accounts: List<Account>) {
         synchronized(lock) {
-            writeLocked(accounts)
-            _accounts.value = accounts
+            val copy = accounts.toList()
+            writeLocked(copy)
+            _accounts.value = copy
             _storageError.value = null
         }
     }
@@ -93,34 +285,55 @@ class EncryptedAccountStore(context: Context) : AccountRepository {
         }
     }
 
-    /**
-     * 引擎后台回填会话凭据时使用：
-     * 1) 若账号在并发期间已被用户删除，绝不“复活”该账号；
-     * 2) 严格保留账号库中原有的 [Account.enabled] 状态，防止指定账号/重试时误将禁用账号永久启用。
-     */
-    fun updateSessionPreservingEnabled(updated: Account) {
-        synchronized(lock) {
-            val list = readLocked().toMutableList()
-            val index = list.indexOfFirst { it.id == updated.id }
-            if (index < 0) return
-            val existing = list[index]
-            val merged = existing.copy(
-                label = updated.label.takeIf { it.isNotBlank() } ?: existing.label,
-                bearer = updated.bearer ?: existing.bearer,
-                sessionId = updated.sessionId ?: existing.sessionId,
-                csrfToken = updated.csrfToken ?: existing.csrfToken,
-                lastOkAt = updated.lastOkAt ?: existing.lastOkAt,
-                userId = updated.userId ?: existing.userId,
-                enabled = existing.enabled,
-            )
-            if (merged == existing) return
-            list[index] = merged
-            writeLocked(list)
-            _accounts.value = list
-        }
+    override fun setEnabled(id: String, enabled: Boolean): Account? = synchronized(lock) {
+        val list = readLocked().toMutableList()
+        val index = list.indexOfFirst { it.id == id }
+        if (index < 0) return null
+        val updated = list[index].copy(enabled = enabled)
+        if (updated == list[index]) return updated
+        list[index] = updated
+        writeLocked(list)
+        _accounts.value = list
+        _storageError.value = null
+        updated
     }
 
-    fun dismissStorageError() {
+    override fun updateSessionPreservingEnabled(
+        updated: Account,
+        verifiedName: String?,
+        clearingStaleBearer: String?,
+    ): Account? = synchronized(lock) {
+        val list = readLocked().toMutableList()
+        val index = list.indexOfFirst { it.id == updated.id }
+        if (index < 0) return null
+        val existing = list[index]
+        val merged = mergeAccountSessionFields(
+            existing = existing,
+            updated = updated,
+            verifiedName = verifiedName,
+            clearingStaleBearer = clearingStaleBearer,
+        )
+        if (merged == existing) return existing
+        list[index] = merged
+        writeLocked(list)
+        _accounts.value = list
+        merged
+    }
+
+    override fun recordLastOkAt(id: String, timestampMs: Long): Account? = synchronized(lock) {
+        val list = readLocked().toMutableList()
+        val index = list.indexOfFirst { it.id == id }
+        if (index < 0) return null
+        val existing = list[index]
+        if (timestampMs <= (existing.lastOkAt ?: 0L)) return existing
+        val updated = existing.copy(lastOkAt = timestampMs)
+        list[index] = updated
+        writeLocked(list)
+        _accounts.value = list
+        updated
+    }
+
+    override fun dismissStorageError() {
         _storageError.value = null
     }
 

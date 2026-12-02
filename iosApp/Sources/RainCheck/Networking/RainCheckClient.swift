@@ -571,6 +571,7 @@ final class RainCheckClient: Sendable {
         }
 
         var isAppClientOverride = false
+        var isMiniProgramClientOverride = false
         for (headerKey, headerValue) in extraHeaders {
             if body != nil && headerKey.caseInsensitiveCompare("Content-Type") == .orderedSame {
                 continue
@@ -581,10 +582,9 @@ final class RainCheckClient: Sendable {
             let trimmedValue = headerValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if headerKey.caseInsensitiveCompare("X-Client") == .orderedSame {
                 if !trimmedValue.isEmpty {
-                    if trimmedValue.caseInsensitiveCompare("app") == .orderedSame {
-                        isAppClientOverride = true
-                    }
-                    // 尊重接口级 x-client 声明（例如官方 App 扫码的 x-client: app），先清旧键防止大小写冲突
+                    isAppClientOverride = trimmedValue.caseInsensitiveCompare("app") == .orderedSame
+                    isMiniProgramClientOverride = trimmedValue.caseInsensitiveCompare("miniprogram") == .orderedSame
+                    // 尊重接口级 x-client 声明（例如官方 App 扫码的 x-client: app 与小程序的 X-Client: miniprogram），先清旧键防止大小写冲突
                     request.setValue(nil, forHTTPHeaderField: "X-Client")
                     request.setValue(trimmedValue, forHTTPHeaderField: headerKey)
                 }
@@ -600,11 +600,13 @@ final class RainCheckClient: Sendable {
             request.setValue(headerValue, forHTTPHeaderField: headerKey)
         }
 
-        if isAppClientOverride {
+        if isAppClientOverride || isMiniProgramClientOverride {
             if let uid = account?.userId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !uid.isEmpty {
                 request.setValue(uid, forHTTPHeaderField: "X-UID")
             }
+        }
+        if isAppClientOverride {
             // IPA 1.3.6 func #50105 实证：官方 App 在 x-client: app 模式下会同步将 sessionid 写入请求头
             if let sid = account?.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !sid.isEmpty {

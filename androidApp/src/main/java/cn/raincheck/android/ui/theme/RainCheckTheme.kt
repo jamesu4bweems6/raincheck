@@ -13,151 +13,231 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * 极光毛玻璃（Aurora Frosted Glass）语义色板。
- * 自适应深浅色系统主题，与 iOS 27 液态玻璃视觉体系遥相呼应，同时贴合 Material 3 Edge-to-Edge。
+ * Monochrome-first neutral Liquid Glass color palette with a single restrained cool-blue accent.
+ * Strictly aligned with iOS `LiquidPalette` and `AccentColor.colorset`.
  */
 @Immutable
-data class GlassPalette(
+data class LiquidColors(
     val isDark: Boolean,
-    val bgTop: Color,
-    val bgMid: Color,
-    val bgBottom: Color,
-    val orbPrimary: Color,
-    val orbSecondary: Color,
-    val orbTertiary: Color,
-    val glassSurface: Color,
-    val glassSurfaceElevated: Color,
-    val glassSurfaceSubtle: Color,
-    val glassBorderTop: Color,
-    val glassBorderBottom: Color,
-    val navBarSurface: Color,
-    val navBarBorder: Color,
-    val navActivePill: Color,
-    val inkPrimary: Color,
-    val inkSecondary: Color,
-    val inkMuted: Color,
-    val accentTeal: Color,
-    val accentCyan: Color,
-    val accentIndigo: Color,
-    val statusSuccess: Color,
-    val statusAlready: Color,
-    val statusDryRun: Color,
-    val statusAuth: Color,
-    val statusExpired: Color,
-    val statusFailed: Color,
-    val statusNeutral: Color,
-    val codeSurface: Color,
+    val canvasBackground: Color,
+    val elevatedSurface: Color,
+    val glassCardSurface: Color,
+    val glassCapsuleSurface: Color,
+    val subtleSurface: Color,
+    val hairline: Color,
+    val selectedPillSurface: Color,
+    val selectedPillBorder: Color,
+    val primaryText: Color,
+    val secondaryText: Color,
+    val tertiaryText: Color,
+    val accent: Color,
+    val onAccent: Color,
+    val accentFill: Color,
+    val accentBorder: Color,
+    val accentRowTint: Color,
+    val success: Color,
+    val successFill: Color,
+    val successBorder: Color,
+    val warning: Color,
+    val warningFill: Color,
+    val warningBorder: Color,
+    val destructive: Color,
+    val destructiveFill: Color,
+    val destructiveBorder: Color,
+    val darkChromeTrack: Color,
+    val darkChromeSelectedPill: Color,
+    val darkChromeSelectedForeground: Color,
+    val darkChromeCard: Color,
+    val darkChromePill: Color,
+    val darkChromeGlassCapsule: Color,
+    val darkChromeBorder: Color,
+    val darkChromeSuccess: Color,
+    val darkChromeWarning: Color,
+    val darkChromeFailure: Color,
+    val darkChromeInfoBlue: Color,
 )
 
-private val LightGlassPalette = GlassPalette(
+private val AccentLight = Color(0xFF1C63C7)
+private val AccentDark = Color(0xFF5C9EF5)
+
+private val DarkChromeTrackColor = Color(0x8F000000)
+private val DarkChromeSelectedPillColor = Color(0xF2FFFFFF)
+private val DarkChromeSelectedForegroundColor = Color(0xFF141414)
+private val DarkChromeCardColor = Color(0xEB1A1A1A)
+private val DarkChromePillColor = Color(0xDB1A1A1A)
+private val DarkChromeGlassCapsuleColor = Color(0xAD1A1A1A)
+private val DarkChromeBorderColor = Color(0x38FFFFFF)
+private val DarkChromeSuccessColor = Color(0xFF30D158)
+private val DarkChromeWarningColor = Color(0xFFFF9F0A)
+private val DarkChromeFailureColor = Color(0xFFFF453A)
+private val DarkChromeInfoBlueColor = Color(0xFF6BBDFF)
+
+val LightLiquidColors = LiquidColors(
     isDark = false,
-    bgTop = Color(0xFFE9F4F7),
-    bgMid = Color(0xFFEBF0FB),
-    bgBottom = Color(0xFFF3EEFA),
-    orbPrimary = Color(0x4D14B8A6),
-    orbSecondary = Color(0x3D4F46E5),
-    orbTertiary = Color(0x3306B6D4),
-    glassSurface = Color(0xC2FFFFFF),
-    glassSurfaceElevated = Color(0xDCFFFFFF),
-    glassSurfaceSubtle = Color(0x88FFFFFF),
-    glassBorderTop = Color(0xE6FFFFFF),
-    glassBorderBottom = Color(0x2E0E7490),
-    navBarSurface = Color(0xDBFFFFFF),
-    navBarBorder = Color(0xB8FFFFFF),
-    navActivePill = Color(0x260D9488),
-    inkPrimary = Color(0xFF0A1D26),
-    inkSecondary = Color(0xFF3F5B68),
-    inkMuted = Color(0xFF6B8490),
-    accentTeal = Color(0xFF0B8A8E),
-    accentCyan = Color(0xFF0284C7),
-    accentIndigo = Color(0xFF4F46E5),
-    statusSuccess = Color(0xFF059669),
-    statusAlready = Color(0xFF0891B2),
-    statusDryRun = Color(0xFF4F46E5),
-    statusAuth = Color(0xFFD97706),
-    statusExpired = Color(0xFF9333EA),
-    statusFailed = Color(0xFFDC2626),
-    statusNeutral = Color(0xFF475569),
-    codeSurface = Color(0x140A1D26),
+    canvasBackground = Color(0xFFF5F5F7),
+    elevatedSurface = Color(0xFFFFFFFF),
+    glassCardSurface = Color(0xEBFFFFFF),
+    glassCapsuleSurface = Color(0xE6FFFFFF),
+    subtleSurface = Color(0x0B000000),
+    hairline = Color(0x14000000),
+    selectedPillSurface = Color(0xFFFFFFFF),
+    selectedPillBorder = Color(0x17000000),
+    primaryText = Color(0xFF111113),
+    secondaryText = Color(0xFF6E6E73),
+    tertiaryText = Color(0xFF8E8E93),
+    accent = AccentLight,
+    onAccent = Color.White,
+    accentFill = AccentLight.copy(alpha = 0.10f),
+    accentBorder = AccentLight.copy(alpha = 0.22f),
+    accentRowTint = AccentLight.copy(alpha = 0.045f),
+    success = Color(0xFF178A45),
+    successFill = Color(0xFF34C759).copy(alpha = 0.10f),
+    successBorder = Color(0xFF34C759).copy(alpha = 0.22f),
+    warning = Color(0xFFE67E00),
+    warningFill = Color(0xFFFF9500).copy(alpha = 0.10f),
+    warningBorder = Color(0xFFFF9500).copy(alpha = 0.24f),
+    destructive = Color(0xFFCC2929),
+    destructiveFill = Color(0xFFFF3B30).copy(alpha = 0.08f),
+    destructiveBorder = Color(0xFFFF3B30).copy(alpha = 0.20f),
+    darkChromeTrack = DarkChromeTrackColor,
+    darkChromeSelectedPill = DarkChromeSelectedPillColor,
+    darkChromeSelectedForeground = DarkChromeSelectedForegroundColor,
+    darkChromeCard = DarkChromeCardColor,
+    darkChromePill = DarkChromePillColor,
+    darkChromeGlassCapsule = DarkChromeGlassCapsuleColor,
+    darkChromeBorder = DarkChromeBorderColor,
+    darkChromeSuccess = DarkChromeSuccessColor,
+    darkChromeWarning = DarkChromeWarningColor,
+    darkChromeFailure = DarkChromeFailureColor,
+    darkChromeInfoBlue = DarkChromeInfoBlueColor,
 )
 
-private val DarkGlassPalette = GlassPalette(
+val DarkLiquidColors = LiquidColors(
     isDark = true,
-    bgTop = Color(0xFF050E17),
-    bgMid = Color(0xFF091726),
-    bgBottom = Color(0xFF0C1224),
-    orbPrimary = Color(0x4514B8A6),
-    orbSecondary = Color(0x423B82F6),
-    orbTertiary = Color(0x3A8B5CF6),
-    glassSurface = Color(0xAD0F2232),
-    glassSurfaceElevated = Color(0xCC132B3E),
-    glassSurfaceSubtle = Color(0x780D1C2B),
-    glassBorderTop = Color(0x38E2F8FF),
-    glassBorderBottom = Color(0x1A2DD4BF),
-    navBarSurface = Color(0xD80C1C2B),
-    navBarBorder = Color(0x36BAE6FD),
-    navActivePill = Color(0x382DD4BF),
-    inkPrimary = Color(0xFFF0F9FF),
-    inkSecondary = Color(0xFFA6C0CE),
-    inkMuted = Color(0xFF6F8A9A),
-    accentTeal = Color(0xFF2DD4BF),
-    accentCyan = Color(0xFF38BDF8),
-    accentIndigo = Color(0xFF818CF8),
-    statusSuccess = Color(0xFF34D399),
-    statusAlready = Color(0xFF22D3EE),
-    statusDryRun = Color(0xFF818CF8),
-    statusAuth = Color(0xFFFBBF24),
-    statusExpired = Color(0xFFC084FC),
-    statusFailed = Color(0xFFF87171),
-    statusNeutral = Color(0xFF94A3B8),
-    codeSurface = Color(0x4D020617),
+    canvasBackground = Color(0xFF0A0A0C),
+    elevatedSurface = Color(0xFF202020),
+    glassCardSurface = Color(0xE01C1C1E),
+    glassCapsuleSurface = Color(0xD91C1C1E),
+    subtleSurface = Color(0x14FFFFFF),
+    hairline = Color(0x24FFFFFF),
+    selectedPillSurface = Color(0xFF383838),
+    selectedPillBorder = Color(0x38FFFFFF),
+    primaryText = Color(0xFFF5F5F7),
+    secondaryText = Color(0xFF98989F),
+    tertiaryText = Color(0xFF636366),
+    accent = AccentDark,
+    onAccent = Color.White,
+    accentFill = AccentDark.copy(alpha = 0.16f),
+    accentBorder = AccentDark.copy(alpha = 0.30f),
+    accentRowTint = AccentDark.copy(alpha = 0.08f),
+    success = Color(0xFF47D67A),
+    successFill = Color(0xFF30D158).copy(alpha = 0.16f),
+    successBorder = Color(0xFF30D158).copy(alpha = 0.32f),
+    warning = Color(0xFFFF9F0A),
+    warningFill = Color(0xFFFF9F0A).copy(alpha = 0.16f),
+    warningBorder = Color(0xFFFF9F0A).copy(alpha = 0.34f),
+    destructive = Color(0xFFFF7066),
+    destructiveFill = Color(0xFFFF453A).copy(alpha = 0.15f),
+    destructiveBorder = Color(0xFFFF453A).copy(alpha = 0.32f),
+    darkChromeTrack = DarkChromeTrackColor,
+    darkChromeSelectedPill = DarkChromeSelectedPillColor,
+    darkChromeSelectedForeground = DarkChromeSelectedForegroundColor,
+    darkChromeCard = DarkChromeCardColor,
+    darkChromePill = DarkChromePillColor,
+    darkChromeGlassCapsule = DarkChromeGlassCapsuleColor,
+    darkChromeBorder = DarkChromeBorderColor,
+    darkChromeSuccess = DarkChromeSuccessColor,
+    darkChromeWarning = DarkChromeWarningColor,
+    darkChromeFailure = DarkChromeFailureColor,
+    darkChromeInfoBlue = DarkChromeInfoBlueColor,
 )
+
+/**
+ * Spatial metrics matching iOS `LiquidMetrics`.
+ */
+object LiquidMetrics {
+    val cornerRadiusCard: Dp = 24.dp
+    val cornerRadiusBanner: Dp = 18.dp
+    val cornerRadiusControl: Dp = 14.dp
+    val cornerRadiusTrace: Dp = 12.dp
+    val cornerRadiusSnippet: Dp = 8.dp
+    val pageHorizontalPadding: Dp = 20.dp
+    val sectionSpacing: Dp = 20.dp
+    val cardPadding: Dp = 18.dp
+
+    val buttonHorizontalPadding: Dp = 24.dp
+    val buttonCompactHorizontalPadding: Dp = 18.dp
+    val buttonVerticalPadding: Dp = 12.dp
+    val buttonMinWidth: Dp = 112.dp
+    val buttonMinHeight: Dp = 46.dp
+
+    val dockControlMinHeight: Dp = 40.dp
+    val dockItemMinWidth: Dp = 48.dp
+    val dockItemMinHeight: Dp = 34.dp
+    val scrollBottomPadding: Dp = 104.dp
+    val sheetScrollBottomPadding: Dp = 28.dp
+    val hairlineWidth: Dp = 0.75.dp
+}
 
 private val LightColorScheme = lightColorScheme(
-    primary = Color(0xFF0B8A8E),
+    primary = AccentLight,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFC7F2F0),
-    onPrimaryContainer = Color(0xFF042F33),
-    secondary = Color(0xFF4F46E5),
+    primaryContainer = Color(0xFFDCE9FA),
+    onPrimaryContainer = Color(0xFF0A2854),
+    secondary = Color(0xFF525257),
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFE0E7FF),
-    onSecondaryContainer = Color(0xFF1E1B4B),
-    tertiary = Color(0xFF0284C7),
+    secondaryContainer = Color(0xFFE9E9EC),
+    onSecondaryContainer = Color(0xFF1C1C1E),
+    tertiary = Color(0xFF6E6E73),
     onTertiary = Color.White,
-    background = Color(0xFFE9F4F7),
-    onBackground = Color(0xFF0A1D26),
-    surface = Color(0xFFF4FAFC),
-    onSurface = Color(0xFF0A1D26),
-    surfaceVariant = Color(0xFFDCECF0),
-    onSurfaceVariant = Color(0xFF3F5B68),
-    outline = Color(0xFF8FB0BC),
-    error = Color(0xFFDC2626),
+    background = Color(0xFFF5F5F7),
+    onBackground = Color(0xFF111113),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF111113),
+    surfaceVariant = Color(0xFFECECEF),
+    onSurfaceVariant = Color(0xFF6E6E73),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF8F8FA),
+    surfaceContainer = Color(0xFFF5F5F7),
+    surfaceContainerHigh = Color(0xFFEFEFF2),
+    surfaceContainerHighest = Color(0xFFE5E5EA),
+    outline = Color(0x2E000000),
+    outlineVariant = Color(0x14000000),
+    error = Color(0xFFCC2929),
     onError = Color.White,
 )
 
 private val DarkColorScheme = darkColorScheme(
-    primary = Color(0xFF2DD4BF),
-    onPrimary = Color(0xFF042426),
-    primaryContainer = Color(0xFF0D4A4C),
-    onPrimaryContainer = Color(0xFFCCFBF1),
-    secondary = Color(0xFF818CF8),
-    onSecondary = Color(0xFF13113B),
-    secondaryContainer = Color(0xFF2B286E),
-    onSecondaryContainer = Color(0xFFE0E7FF),
-    tertiary = Color(0xFF38BDF8),
-    onTertiary = Color(0xFF052436),
-    background = Color(0xFF050E17),
-    onBackground = Color(0xFFF0F9FF),
-    surface = Color(0xFF0B1926),
-    onSurface = Color(0xFFF0F9FF),
-    surfaceVariant = Color(0xFF142838),
-    onSurfaceVariant = Color(0xFFA6C0CE),
-    outline = Color(0xFF355163),
-    error = Color(0xFFF87171),
-    onError = Color(0xFF3B0909),
+    primary = AccentDark,
+    onPrimary = Color(0xFF08224A),
+    primaryContainer = Color(0xFF173664),
+    onPrimaryContainer = Color(0xFFDCE9FA),
+    secondary = Color(0xFF98989F),
+    onSecondary = Color(0xFF1C1C1E),
+    secondaryContainer = Color(0xFF2C2C2E),
+    onSecondaryContainer = Color(0xFFF5F5F7),
+    tertiary = Color(0xFF8E8E93),
+    onTertiary = Color(0xFF1C1C1E),
+    background = Color(0xFF0A0A0C),
+    onBackground = Color(0xFFF5F5F7),
+    surface = Color(0xFF202020),
+    onSurface = Color(0xFFF5F5F7),
+    surfaceVariant = Color(0xFF2C2C2E),
+    onSurfaceVariant = Color(0xFF98989F),
+    surfaceContainerLowest = Color(0xFF0A0A0C),
+    surfaceContainerLow = Color(0xFF161618),
+    surfaceContainer = Color(0xFF1C1C1E),
+    surfaceContainerHigh = Color(0xFF242426),
+    surfaceContainerHighest = Color(0xFF2C2C2E),
+    outline = Color(0x3DFFFFFF),
+    outlineVariant = Color(0x24FFFFFF),
+    error = Color(0xFFFF7066),
+    onError = Color(0xFF420A07),
 )
 
 private val RainCheckTypography = Typography(
@@ -168,35 +248,40 @@ private val RainCheckTypography = Typography(
         letterSpacing = (-0.4).sp,
     ),
     headlineSmall = TextStyle(
-        fontWeight = FontWeight.Bold,
-        fontSize = 21.sp,
-        lineHeight = 27.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
         letterSpacing = (-0.2).sp,
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
+        fontSize = 17.sp,
+        lineHeight = 23.sp,
     ),
     titleSmall = TextStyle(
         fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 19.sp,
+        fontSize = 15.sp,
+        lineHeight = 20.sp,
+    ),
+    bodyLarge = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
     ),
     bodyMedium = TextStyle(
         fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
+        fontSize = 15.sp,
+        lineHeight = 21.sp,
     ),
     bodySmall = TextStyle(
         fontWeight = FontWeight.Normal,
-        fontSize = 12.sp,
-        lineHeight = 17.sp,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
     ),
     labelLarge = TextStyle(
         fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 18.sp,
+        fontSize = 15.sp,
+        lineHeight = 20.sp,
     ),
     labelMedium = TextStyle(
         fontWeight = FontWeight.Medium,
@@ -204,18 +289,29 @@ private val RainCheckTypography = Typography(
         lineHeight = 16.sp,
     ),
     labelSmall = TextStyle(
-        fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
         lineHeight = 15.sp,
     ),
 )
 
-val LocalGlassPalette = staticCompositionLocalOf { LightGlassPalette }
+fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = "tnum")
+
+fun TextStyle.monospaced(): TextStyle = copy(
+    fontFamily = FontFamily.Monospace,
+    fontFeatureSettings = "tnum",
+)
+
+val LocalLiquidColors = staticCompositionLocalOf { LightLiquidColors }
+
+object LiquidTheme {
+    val colors: LiquidColors
+        @Composable get() = LocalLiquidColors.current
+}
 
 object RainCheckTheme {
-    val glass: GlassPalette
-        @Composable get() = LocalGlassPalette.current
+    val colors: LiquidColors
+        @Composable get() = LocalLiquidColors.current
 }
 
 @Composable
@@ -223,29 +319,14 @@ fun RainCheckTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
-    val palette = if (darkTheme) DarkGlassPalette else LightGlassPalette
-    val scheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val liquidColors = if (darkTheme) DarkLiquidColors else LightLiquidColors
+    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
 
-    CompositionLocalProvider(LocalGlassPalette provides palette) {
+    CompositionLocalProvider(LocalLiquidColors provides liquidColors) {
         MaterialTheme(
-            colorScheme = scheme,
+            colorScheme = colorScheme,
             typography = RainCheckTypography,
             content = content,
         )
-    }
-}
-
-/** 按雨课堂站点 / 校区给出辨识度高且协调的主题色。 */
-fun campusAccentColor(host: String, isDark: Boolean): Color {
-    val lower = host.lowercase()
-    return when {
-        lower.contains("pro.yuketang") -> if (isDark) Color(0xFFA78BFA) else Color(0xFF6D28D9)
-        lower.contains("changjiang") -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
-        lower.contains("huanghe") -> if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
-        lower.contains("xuetangx") -> if (isDark) Color(0xFF34D399) else Color(0xFF059669)
-        lower.contains("127.0.0.1") || lower.contains("localhost") ->
-            if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
-        lower.contains("www.yuketang") -> if (isDark) Color(0xFF2DD4BF) else Color(0xFF0B8A8E)
-        else -> if (isDark) Color(0xFFF472B6) else Color(0xFFBE185D)
     }
 }

@@ -46,30 +46,57 @@ object QrParser {
 
         val dynamicKeys = spec.dynamicKeys.filter { it.isNotBlank() }
         val hasDynamic = dynamicKeys.isNotEmpty() && dynamicKeys.all { !query[it].isNullOrBlank() }
-        val isDynamicQrPath = path.contains("dynamic-qr", ignoreCase = true)
 
-        // 明确签到路径信号（含 check-in / checkin / dynamic-qr，绝不因路径含 qrcode/scan 误判为登录码）
-        val isExplicitCheckinPath = isDynamicQrPath ||
-            path.contains("check-in", ignoreCase = true) ||
-            path.contains("checkin", ignoreCase = true)
-
-        // 明确登录信号（匹配 path 或特定参数，绝不误匹配 host）
-        val isExplicitLogin = path.contains("qrconnect", ignoreCase = true) ||
-            path.contains("login", ignoreCase = true) ||
-            path.contains("scan-handler", ignoreCase = true) ||
+        val lowerPath = path.lowercase()
+        // 明确登录信号（仅匹配 path 或特定参数，绝不误匹配 host）
+        val isExplicitLogin = lowerPath.contains("qrconnect") ||
+            lowerPath.contains("login") ||
+            lowerPath.contains("scan-handler") ||
             query.containsKey("qrContent")
 
-        // 宽泛登录路径提示（来自 profile.qr.loginPathHints，仅匹配 path 且优先级低于显式 lessonId 与签到路径）
-        val isBroadLoginPath = !isExplicitCheckinPath && spec.loginPathHints.any { hint ->
-            hint.isNotBlank() && path.contains(hint, ignoreCase = true)
+        // 明确签到路径信号（如 /api/v3/lesson/check-in/dynamic-qr-code、/checkin、/check-in、/check_in）
+        val isDynamicQrPath = lowerPath.contains("dynamic-qr")
+        val isCheckinPath = isDynamicQrPath ||
+            lowerPath.contains("check-in") ||
+            lowerPath.contains("checkin") ||
+            lowerPath.contains("check_in")
+
+        val isRainClassroomHost = if (host == null) {
+            false
+        } else {
+            val hostOnly = profile.normalizeHostPort("https", host)
+            hostOnly == "yuketang.cn" ||
+                profile.isAllowedCampusHttpsSubdomain(hostOnly) ||
+                hostOnly == "ykt.io" ||
+                hostOnly == "xuetangx.com" ||
+                hostOnly.endsWith(".xuetangx.com") ||
+                hostOnly == "yuketang" ||
+                profile.editionForHost(host) != null ||
+                profile.qr.allowedUrlHosts.any { it.equals(host, ignoreCase = true) }
         }
 
-        val isPureDigits = clean.isNotEmpty() && clean.all { it.isDigit() }
+        val hasAnyCheckinSignal = isCheckinPath ||
+            lessonId != null ||
+            classroomId != null ||
+            checkinId != null ||
+            !query["c"].isNullOrBlank() ||
+            !query["t"].isNullOrBlank() ||
+            !query["s"].isNullOrBlank()
+
+        // 宽泛登录路径提示（来自 profile.qr.loginPathHints，优先级低于显式签到路径 / lessonId / classroomId / 动态码参数）
+        val isBroadLoginPath = !hasAnyCheckinSignal && spec.loginPathHints.any { hint ->
+            val trimmed = hint.trim()
+            trimmed.isNotEmpty() && lowerPath.contains(trimmed.lowercase())
+        }
+
+        val isPureDigits = clean.isNotEmpty() && clean.all { it in '0'..'9' }
 
         val kind = when {
-            hasDynamic || isDynamicQrPath -> TicketKind.DYNAMIC_CHECKIN
+            hasDynamic -> TicketKind.DYNAMIC_CHECKIN
             isExplicitLogin -> TicketKind.LOGIN
+            isRainClassroomHost && isDynamicQrPath -> TicketKind.DYNAMIC_CHECKIN
             lessonId != null || classroomId != null || isPureDigits -> TicketKind.LESSON_ONLY
+            isRainClassroomHost && isCheckinPath && (query.isNotEmpty() || checkinId != null) -> TicketKind.DYNAMIC_CHECKIN
             isBroadLoginPath -> TicketKind.LOGIN
             else -> TicketKind.UNKNOWN
         }
@@ -88,7 +115,10 @@ object QrParser {
         )
     }
 
-    /** 解析 `a=1&b=2`，值做完整 UTF-8 URL 解码；重复键保留第一个。 */
+    fun isHostAllowlisted(host: String?, profile: ProtocolProfile = ProtocolProfile()): Boolean =
+        profile.isHostAllowlisted(host)
+
+    /** 解析 `a=1&b=2`，值做完整 UTF-8 URL 解码；对 `c`/`s`/`ticket` 的纯 ASCII Base64 令牌保留字面量 `+`；重复键保留第一个。 */
     fun queryOf(query: String): Map<String, String> {
         val cleaned = query.substringBefore('#')
         if (cleaned.isBlank()) return emptyMap()
@@ -100,10 +130,66 @@ object QrParser {
             val value = if (idx >= 0) pair.substring(idx + 1) else ""
             val decodedKey = decode(key)
             if (decodedKey.isNotBlank() && !out.containsKey(decodedKey)) {
-                out[decodedKey] = decode(value)
+                out[decodedKey] = decodeQueryValue(value, decodedKey)
             }
         }
         return out
+    }
+
+    /**
+     * 查询参数值解码：对 `c` / `s` / `ticket` 中纯 ASCII Base64 样式令牌保留字面量 `+`，
+     * 对普通表单参数与多字节中文混合值保持 `+` 转空格以完全兼容跨端测试向量。
+     */
+    internal fun decodeQueryValue(value: String, key: String): String {
+        val lowerKey = key.lowercase()
+        val isTokenKey = lowerKey == "c" || lowerKey == "s" || lowerKey == "ticket"
+        if (isTokenKey && value.contains('+') && isAsciiBase64TokenCandidate(value)) {
+            return decodePercentUtf8(value)
+        }
+        return decode(value)
+    }
+
+    private fun isAsciiBase64TokenCandidate(value: String): Boolean {
+        if (value.isEmpty()) return false
+        return value.all { ch ->
+            ch in '0'..'9' ||
+                ch in 'A'..'Z' ||
+                ch in 'a'..'z' ||
+                ch == '+' ||
+                ch == '/' ||
+                ch == '=' ||
+                ch == '-' ||
+                ch == '_' ||
+                ch == '%'
+        }
+    }
+
+    /** 仅解 `%XX` 百分号编码、保留字面量 `+` 的 UTF-8 安全解码。 */
+    internal fun decodePercentUtf8(value: String): String {
+        if (!value.contains('%')) return value
+        val bytes = ArrayList<Byte>(value.length)
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '%' && i + 2 < value.length) {
+                val v = value.substring(i + 1, i + 3).toIntOrNull(16)
+                if (v == null) {
+                    bytes.add('%'.code.toByte())
+                    i++
+                } else {
+                    bytes.add(v.toByte())
+                    i += 3
+                }
+            } else {
+                val start = i
+                while (i < value.length && value[i] != '%') {
+                    i++
+                }
+                val utf8 = value.substring(start, i).encodeToByteArray()
+                for (b in utf8) bytes.add(b)
+            }
+        }
+        return bytes.toByteArray().decodeToString()
     }
 
     /** UTF-8 安全 URL 解码：正确保留多字节中文及代理对，不截断高位字节。 */

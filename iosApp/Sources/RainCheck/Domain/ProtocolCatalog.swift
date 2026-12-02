@@ -724,6 +724,29 @@ enum ProtocolCatalog {
                 auth: true,
                 note: "IPA 实证查询参数名为 lesson_id"
             ),
+            "qrVerify": EndpointSpec(
+                method: "POST",
+                path: "/api/v3/mini-program/qr-code/verify",
+                body: [
+                    "qrContent": .string("{qrRaw}"),
+                    "qrTime": .string("{qrTime}")
+                ],
+                headers: ["X-Client": "miniprogram"],
+                auth: true,
+                note: "实网抓包实证：动态二维码核验第一步，提交原始二维码 URL 与毫秒时间戳换取服务端签发的 lessonId 与短效 ticket"
+            ),
+            "checkinVerifiedTicket": EndpointSpec(
+                method: "POST",
+                path: "/api/v3/lesson/checkin",
+                body: [
+                    "source": .int(1),
+                    "lessonId": .string("{lessonId}"),
+                    "ticket": .string("{ticket}")
+                ],
+                headers: ["X-Client": "miniprogram"],
+                auth: true,
+                note: "实网抓包实证：动态二维码签到第二步，携带 qr-code/verify 签发的短效 ticket 与 source=1 提交课堂签到"
+            ),
             "appScan": EndpointSpec(
                 method: "POST",
                 path: "/api/v3/app/scan",
