@@ -1173,6 +1173,9 @@ final class CheckInOrchestratorTests: XCTestCase {
         let session = MockNetworkSupport.makeSession { request in
             let auth = MockNetworkSupport.headerValue("Authorization", in: request) ?? ""
             seenAuths.withLock { $0.append(auth) }
+            if request.url?.path == "/api/v3/mini-program/qr-code/verify" {
+                return .json(200, #"{"code":0,"msg":"OK","data":{"lessonId":"1529274209982060032","role":5,"ticket":"d4dfdeb3"}}"#)
+            }
             if request.url?.path == "/api/v3/app/scan" {
                 return .json(200, #"{"code":0,"msg":"OK","data":{"type":"checkin","value":"1529274209982060032"}}"#)
             }
