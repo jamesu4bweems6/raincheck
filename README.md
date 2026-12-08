@@ -1,69 +1,103 @@
-# RainCheck · 雨课堂多账号扫码签到（脱离官方客户端）
+# RainCheck · 雨课堂多账号扫码签到工具
 
-一套**不依赖官方 App、全程未签名构建**的多端离线协议研究与演练工具：一次扫描课堂二维码，多账号并发提交签到并保留完整原始报文轨迹。
+一套脱离官方客户端的多端离线协议研究与并发签到工具：**Android（Jetpack Compose Material 3）**、**iOS（SwiftUI · iOS 26/27 Liquid Glass）** 与 **CLI（JVM）** 三端共用同一份协议定义与测试向量，支持一次扫码并发提交多账号签到、同轮自动去重、持久化历史记录与脱敏诊断报告导出。
 
 ```text
-                ┌───────────── 老师端二维码（静态 / 动态 c/t/s/v）─────────────┐
-                │                                                              │
-   Android（Jetpack Compose M3 + CameraX/ZXing）        iOS（SwiftUI · iOS 26/27 Liquid Glass）
-   CLI（JVM 命令行，支持 --profile 外部协议）           独立原生 Swift 引擎 + Keychain + RainCheckTests
-                │                                                              │
-       core（KMP: JVM / Android 共享）                          同协议、同向量对齐
-                └──────────────► protocol/profile.json ◄───────────────────────┘
+                ┌──────────── 课堂二维码（动态码 / 静态码 / 相册图片）────────────┐
+                │                                                                 │
+   Android（Compose M3 · Liquid Glass）                 iOS（SwiftUI · Liquid Glass）
+   CameraX + ZXing · Keystore AES-GCM                  AVFoundation · Keychain Vault
+   CLI（JVM 命令行，支持 --profile 热切换）              独立原生 Swift 协议引擎
+                │                                                                 │
+        core（KMP: Android / JVM 共享）                         同协议、同向量对齐
+                └──────────────► protocol/profile.json ◄──────────────────────────┘
                                            │
-                        ┌──────────────────┼──────────────────┐
-                 Web 短信 / 扫码登录      策略链回退签到         会话自愈回填
-             (iOS Web / CLI 桌面推断)   白名单护栏 + DRY_RUN     Set-Auth / Set-Cookie
+               ┌───────────────────────────┼───────────────────────────┐
+      手机号短信验证码登录             两步核验 + 策略链回退              会话自愈回填
+   (Web /pc/login/ + 交互式人机验证)  (qr-code/verify → app/scan → 回退) (Set-Auth / Set-Cookie)
 ```
 
-## 1. 核心特性
+---
 
-| 能力 | 说明 |
-|---|---|
-| 多账号安全仓库 | 支持 `Authorization: Bearer` 与 `sessionid + csrftoken` 双载体；Android 采用 **Keystore AES-GCM** 加密存储，iOS 采用 **Keychain** + 文件保护 + 排除 iCloud 备份，CLI 采用原子落盘与严格文件权限 |
-| 全新双端视觉 | Android 采用 **Jetpack Compose Material 3** 极光毛玻璃 + CameraX/ZXing Core 原生扫码；iOS 采用 **SwiftUI iOS 26/27 液态玻璃（Liquid Glass）** 设计系统（`GlassEffectContainer` / `.glassEffect` + 兼容护栏） |
-| 并发与策略回退 | 账号间并发（1–32 可调，默认错开 60ms）、账号内串行；按 `DYN_TICKET_14` → `DYN_TICKET_5` → `LESSON_DESKTOP` → `LESSON_WEB` → `QR_URL_POST` → `QR_URL_GET` 回退 |
-| 安全防外泄护栏 | `QR_URL_POST` / `QR_URL_GET` 强制 Scheme + Host 白名单，拒绝向任意第三方域外泄凭据或吸收响应头；双端默认关闭扫到即自动提交；导出报告**零明文凭据** |
-| 会话自愈 | 响应头 `set-auth` / `Authorization` / `Set-Cookie` 自动回填当前会话与账号池，后续重试与策略即时生效 |
-| 报文实验室与零请求演练 | 完整保留每次尝试的请求行、请求体、响应摘要与耗时；`--dry-run` / 演练模式严格零网络请求（输出 `DRY_RUN`） |
-| 协议数据化与强一致校验 | 所有端点、模板、策略与关键字收敛在 `protocol/profile.json`；**仅 CLI 支持 `--profile` 热切换外部协议**，移动端通过同步协议副本重新构建并由 CI 强制 SHA-256 校验 |
+## 1. 三端功能矩阵
 
-## 2. 目录结构
+Android 端与 iOS 端已完成核心功能、交互状态机与协议引擎全量对齐：
+
+| 模块 | Android（`androidApp/`） | iOS（`iosApp/`） | CLI（`cli/`） |
+|---|---|---|---|
+| **界面与导航** | Jetpack Compose M3 液态玻璃风格（签到 / 账号 / 记录 3-Tab） | SwiftUI iOS 26/27 原生 Liquid Glass（`GlassEffectContainer` + 兼容降级） | JVM 命令行 |
+| **签到工作流** | 先选账号后扫码，扫到即自动发起并发签到；支持并发数（1–32）、错峰间隔、单策略重试次数（默认 3，动态码限幅 2）与演练模式 | 与 Android 一致 | `signin --qr` / `--dry-run` / `--concurrency` |
+| **连续扫码与图片识别** | CameraX + ZXing Core（无 GMS 依赖）：连续会话扫码、双指/快捷变焦、点击对焦、手电筒、相册图片识码、悬浮状态 HUD、同轮已成功账号自动跳过 | AVFoundation：连续会话扫码、双指/快捷变焦、点击对焦、手电筒、相册图片识码、悬浮状态 HUD、同轮已成功账号自动跳过 | `--qr "@qr.txt"` |
+| **账号登录与导入** | 手机号短信验证码登录（Web `/pc/login/` + WebView 腾讯防水墙 / hCaptcha 人工验证）；手动导入/编辑（智能粘贴自动提取 `Bearer` / `sessionid` / `csrftoken`）；单账号/批量验活 | 与 Android 一致（WKWebView 人机验证） | `accounts import`（支持 `--token-stdin` / `RAINCHECK_TOKEN`）与扫码登录 |
+| **凭据安全存储** | Android Keystore `AES/GCM/NoPadding` 加密仓库 + 原子替换 + 排除云备份 | iOS Keychain（`AfterFirstUnlockThisDeviceOnly`）+ 文件保护 + 排除 iCloud 备份 | `ReentrantLock` + 原子落盘 + `0600` 权限 |
+| **历史与脱敏导出** | 本地持久化最近 200 条签到记录；支持单次 / 当前批次 / 全部历史 3 种脱敏 JSON 报告导出（零明文凭据） | 与 Android 一致（`SignResult.CodingKeys` 永久排除 `refreshedAccount`） | `--json report.json` 脱敏轨迹导出 |
+
+---
+
+## 2. 签到协议引擎与安全边界
+
+- **多策略自适应链**：
+  1. 动态二维码优先执行实网实证两步核验（`QR_VERIFY_CHECKIN`：`POST /api/v3/lesson/check-in/qr-code/verify` → `checkinVerifiedTicket`），以及官方两步扫码（`APP_SCAN_CHECKIN`：`POST /api/v3/app/scan` → `POST /api/v3/lesson/checkin`），并在触发 `50000 UNAUTHENTICATED` 时自动以 `X-Client: web` + 清理失效 Bearer 重试恢复。
+  2. 按需自动回退至 `DYN_TICKET_14` → `DYN_TICKET_5` → `LESSON_DESKTOP` → `LESSON_WEB` → `QR_URL_POST` → `QR_URL_GET`。
+- **并发与会话自愈**：账号间并发、账号内串行执行；任意响应携带 `set-auth` / `Authorization` / 有效 `Set-Cookie` 时即时合并到当前会话并安全回写账号池（保留启用态，绝不复活并发期间已删除的账号）。
+- **防外泄护栏**：
+  - `QR_URL_POST` / `QR_URL_GET` 严格校验 Scheme 与域名白名单，拒绝向任意第三方域发送凭据或吸收其响应头。
+  - `CredentialSanitizer` 统一对诊断文本、请求 URL 与导出 JSON 做凭据脱敏，确保外发报告**零明文凭据**。
+  - 演练模式（`DRY_RUN`）严格**零网络请求**，仅输出策略渲染轨迹。
+- **单一协议事实源**：所有站点、端点、模板与状态关键字收敛于 [`protocol/profile.json`](protocol/profile.json)，通过 [`tools/check_artifacts.py`](tools/check_artifacts.py) 在本地和 CI 中强制校验源码、CLI jar 与 APK 内嵌副本的 SHA-256 逐字节一致。
+
+---
+
+## 3. 目录结构
 
 ```text
-work/raincheck/
-├─ core/                       Kotlin Multiplatform 协议引擎（Android / JVM 共享；iosMain 未链接至 iosApp）
-│  ├─ commonMain               Account、QrParser、RainCheckApi、LoginService、SignInEngine
-│  └─ commonTest               基于真实 profile.json 与 qr_cases.json 的单测套件（>= 20 用例）
+.
+├─ core/                       Kotlin Multiplatform 共享协议引擎（Android / JVM）
+│  ├─ src/commonMain           Profile / Template / QrParser / RainCheckApi / PhoneLoginClient / SignInEngine / HistoryModels / CredentialSanitizer
+│  └─ src/commonTest           基于真实 profile.json 与 qr_cases.json 的 56 项核心单测
 ├─ cli/                        JVM 命令行客户端（parse / accounts / login / signin / context / probe）
-├─ androidApp/                 Android 客户端（Jetpack Compose M3 + CameraX + Keystore AES-GCM，未签名 APK）
-├─ iosApp/                     iOS 客户端（SwiftUI iOS 26/27 Liquid Glass + 独立 Swift 引擎 + RainCheckTests）
-├─ protocol/profile.json       协议单一事实来源（CI 强制与 Android/iOS/CLI 产物逐字节校验）
-├─ protocol/vectors/           跨端二维码解析测试向量（qr_cases.json，JVM 与 Swift 单测共用）
-├─ tools/mock_server.py        零依赖严格本地演练服务端（双载体鉴权 / source=14 回退 / Web 短信与扫码登录 / 会话刷新）
-├─ tools/demo.py               跨平台 6 组全场景端到端验证（8 账号 16 次回退、严格 ALREADY、401、过期、dry-run、登录）
-├─ tools/check_artifacts.py    协议同步 / JUnit XML / APK V1+V2+V3 未签名 / iOS YAML 结构化校验工具
-├─ tools/verify.ps1            Windows 一键离线全量验收脚本
-├─ docs/PROTOCOL.md            协议事实集与 IPA 1.3.6 静态逆向诚实溯源
-├─ docs/ARCHITECTURE.md        分层架构、状态机、安全边界与测试体系
-└─ docs/BUILD.md               本地与 CI（ubuntu-latest / macos-26）构建指南
+├─ androidApp/                 Android 客户端（Compose M3 + CameraX + Keystore AES-GCM + 11 项状态对齐单测）
+├─ iosApp/                     iOS 客户端（SwiftUI Liquid Glass + 独立 Swift 引擎 + RainCheckTests + project.yml）
+├─ protocol/
+│  ├─ profile.json             协议单一事实来源
+│  └─ vectors/qr_cases.json    跨端共享的二维码解析测试向量
+├─ tools/
+│  ├─ mock_server.py           零依赖严格本地离线演练服务端
+│  ├─ demo.py                  跨平台 6 组全场景端到端验收脚本
+│  ├─ check_artifacts.py       协议 SHA-256 / JUnit XML / APK 未签名 / iOS 工程结构校验器
+│  └─ verify.ps1               Windows 一键离线全量验收脚本
+├─ docs/
+│  ├─ PROTOCOL.md              协议事实集、IPA 1.3.6 静态逆向证据与风险披露
+│  ├─ ARCHITECTURE.md          分层架构、状态机、安全边界与测试体系
+│  └─ BUILD.md                 本地与 CI 构建、测试及重签安装指南
+└─ .github/workflows/          android-unsigned.yml（ubuntu-latest）与 ios-unsigned.yml（macos-26）
 ```
 
-## 3. 快速开始（离线演练）
+---
+
+## 4. 快速开始与离线验收
+
+所有测试与端到端演练均在本地离线 Mock 服务端运行，不访问真实雨课堂接口。
+
+### 一键全量验收（Windows PowerShell）
 
 ```powershell
-cd work\raincheck
-
-# 方式一：一键全量离线验收（协议同步 → 强制重跑单测 → CLI → 6 组 E2E 演练 → 未签名 APK → iOS 结构校验）
+# 依次执行：协议同步 → Core/CLI/Android 单测（--rerun + JUnit XML 断言）→ CLI 发行包 → 6 组 E2E 演练 → 未签名 APK 校验 → iOS 工程校验 → 工作区卫生检查
 powershell -NoProfile -File tools\verify.ps1
 
-# 方式二：分步运行协议单测与端到端演练
-.\gradlew.bat :core:jvmTest --rerun --console=plain
+# 验收通过并同步更新 dist/RainCheck-1.0.0-unsigned.apk
+powershell -NoProfile -File tools\verify.ps1 -UpdateDist
+```
+
+### 分步运行单测与演练
+
+```powershell
+.\gradlew.bat :core:jvmTest --rerun :cli:test --rerun :androidApp:testDebugUnitTest --rerun --console=plain
 .\gradlew.bat :cli:installDist --console=plain
 python tools\demo.py
 ```
 
-CLI 常用命令（真实环境使用前请先阅读 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) 风险披露）：
+### CLI 常用示例
 
 ```powershell
 $cli = "cli\build\install\cli\bin\cli.bat"
@@ -71,37 +105,61 @@ $cli = "cli\build\install\cli\bin\cli.bat"
 # 推荐通过 stdin 或环境变量 RAINCHECK_TOKEN 导入凭据，避免命令行历史留痕
 "<YOUR_TOKEN>" | & $cli accounts import --label 张三 --token-stdin --host www.yuketang.cn
 
-# 或扫码登录（⚠️ 登录轮询链为外部桌面脚本推断，未实网验证）
-& $cli login --label 李四 --host pro.yuketang.cn
-
-# 演练模式（零网络请求）或并发签到
+# 解析二维码 / 演练模式（零网络请求）/ 并发签到并导出脱敏报告
+& $cli parse "c=abc&t=1763900000&s=sig&v=2"
 & $cli signin --qr "@qr.txt" --concurrency 8 --dry-run
 & $cli signin --qr "@qr.txt" --concurrency 8 --json report.json
 ```
 
-## 4. 构建与 CI（全程未签名）
+---
 
-- **Android（本机 / `ubuntu-latest` CI）**：
-  - 构建：`.\gradlew.bat :androidApp:assembleRelease --console=plain`
-  - 产物：`androidApp/build/outputs/apk/release/androidApp-release-unsigned.apk`（归档于 `dist/RainCheck-1.0.0-unsigned.apk`）
-  - 门禁：同时扫描 **V1（`META-INF/*.RSA/.DSA/.EC/.SF`）** 与 **V2/V3（`APK Sig Block 42`）** 确保真未签名，且验证内嵌 `assets/protocol_profile.json` SHA-256 一致。
-  - 工作流：[`.github/workflows/android-unsigned.yml`](.github/workflows/android-unsigned.yml)
-- **iOS（macOS / `macos-26` CI，本机 Windows 不编译 IPA）**：
-  - 交付源码 + `iosApp/project.yml`（XcodeGen）+ `RainCheckTests` 单元测试靶标。
-  - 工作流：[`.github/workflows/ios-unsigned.yml`](.github/workflows/ios-unsigned.yml) 运行于 **`macos-26`**（支持 Xcode 26/27 与 iOS 26/27 Liquid Glass SDK），依次执行 `cmp -s` 协议强校验、Simulator 单元测试、未签名 `.app` 构建、零 `_CodeSignature` 断言并产出 `RainCheck-unsigned.ipa`。
-- 完整命令与重签安装步骤见 [`docs/BUILD.md`](docs/BUILD.md) 与 [`dist/README.md`](dist/README.md)。
+## 5. 构建、签名与 CI
 
-## 5. 协议溯源与诚实边界
+仓库与 CI 默认全程产出**未签名包**（不包含任何签名证书或描述文件），真机安装前需自行签名：
 
-完整证据矩阵与风险披露请务必阅读 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。要点如下：
+### Android（本地 / `ubuntu-latest` CI）
 
-- **IPA 1.3.6 静态实证**：核心生产域（`www`/`pro`/`changjiang`/`huanghe.yuketang.cn`、`www.xuetangx.com`，其中荷塘雨课堂对应 `pro.yuketang.cn`）、双载体鉴权、`Set-Auth`/`Set-Cookie`、移动端登录路由（`/api/v3/user/code/send`、`/api/v3/user/login/app`）、`/api/v3/lesson/checkin`、`/api/lesson/web_check_in`、`/wxapi/lesson_check_in`、`/api/v3/app/scan`、`dynamic_qr_error`、`app://yuketang` 等。
-- **Web 端协议适配**：统一采用 Web 请求头（`X-Client: web`、`xtbz: ykt`，学堂在线自动切换为 `xt`，动态同源 `Origin`/`Referer`）；Android/iOS 双端手机号验证码登录均采用 Web PC 端 `/pc/login/send_sms_login_code/` 与 `/pc/login/verify_pwd_login/`（IPA 1.3.6 移动端对应 `/api/v3/user/code/send` + `/api/v3/user/login/app`），且 `authKeywords` 包含 `"登陆"` 与 `"unauthenticated"`。
-- **`⚠️ 未实网验证（外部桌面脚本推断）`**：CLI/Android 扫码登录 4 端点轮询链、动态码 `c/t/s/v` 参数语义及 `source=14/5/1` 请求体均在 IPA 中 0 命中，未经实网抓包验证。
-- **尚未覆盖 / 未决风险**：第一方 1024-bit RSA 加密字段用途、`wss://<host>/wsapp/` 实时长连接、腾讯/hCaptcha 验证码挑战、静态未验证的运行期 TLS 校验，以及未接入的定位签到接口族。
+```powershell
+# 1) 构建未签名 Release APK
+.\gradlew.bat :androidApp:assembleRelease --console=plain
+# 输出：androidApp/build/outputs/apk/release/androidApp-release-unsigned.apk
 
-## 6. 合规声明
+# 2) 验证真未签名（V1 + V2/V3 均为未签名）与内嵌协议 SHA-256 一致
+python tools\check_artifacts.py apk-unsigned androidApp\build\outputs\apk\release\androidApp-release-unsigned.apk
+python tools\check_artifacts.py profile-sync --root . --apk androidApp\build\outputs\apk\release\androidApp-release-unsigned.apk
+```
 
-- 仅面向自有账号、自有设备与离线本地演练环境；仓库不含任何真实账号、Cookie、Token 或签名证书，也不内置高校私有化子域名。
-- 不提供验证码识别、风控对抗或批量注册能力。
-- 签到数据属于教学过程数据，多账号代签会与课堂出勤记录冲突，使用前请确认所在学校与课程规定。
+> **关于安装报错 `-103`（`INSTALL_PARSE_FAILED_NO_CERTIFICATES`）**：Android 禁止直接安装未签名 APK。真机安装前请使用自有密钥或本机调试密钥对齐并签名（详见 [`dist/README.md`](dist/README.md)）：
+> ```bash
+> zipalign -p -f 4 RainCheck-1.0.0-unsigned.apk RainCheck-aligned.apk
+> apksigner sign --ks ~/.android/debug.keystore --ks-key-alias androiddebugkey \
+>   --ks-pass pass:android --key-pass pass:android \
+>   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+>   --out RainCheck-1.0.0-signed.apk RainCheck-aligned.apk
+> ```
+
+- GitHub Actions 流水线：[`.github/workflows/android-unsigned.yml`](.github/workflows/android-unsigned.yml)
+
+### iOS（macOS / `macos-26` CI）
+
+- 源码与 XcodeGen 工程定义位于 [`iosApp/`](iosApp/)，包含 `RainCheckTests` XCTest 单元测试靶标。
+- GitHub Actions 流水线：[`.github/workflows/ios-unsigned.yml`](.github/workflows/ios-unsigned.yml) 运行于 `macos-26`（Xcode 26/27 + iOS 26/27 Liquid Glass SDK），依次执行协议逐字节比对、Simulator 单测、未签名 `.app` 构建、零 `_CodeSignature` 断言并打包 `RainCheck-unsigned.ipa`。
+- 真机安装需自行使用开发者证书或重签工具（Xcode / AltStore / TrollStore 等），完整构建步骤见 [`docs/BUILD.md`](docs/BUILD.md)。
+
+---
+
+## 6. 协议溯源与边界说明
+
+详细证据矩阵与已知边界请查阅 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) 与 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：
+
+- **静态逆向实证（官方 IPA 1.3.6）**：生产站点域名（`www` / `pro` / `changjiang` / `huanghe.yuketang.cn`、`www.xuetangx.com`）、双载体鉴权、`Set-Auth` / `Set-Cookie`、`/api/v3/app/scan`、`/api/v3/lesson/checkin`、`/api/lesson/web_check_in`、`/wxapi/lesson_check_in`、`dynamic_qr_error`、`app://yuketang` 等。
+- **Web 端协议适配**：统一使用 Web 请求头（`X-Client: web`、`xtbz: ykt`，学堂在线自动切换为 `xt`，动态同源 `Origin` / `Referer`）；Android 与 iOS 手机号验证码登录均采用 Web PC 端 `/pc/login/send_sms_login_code/` 与 `/pc/login/verify_pwd_login/`，人机验证通过内置 WebView/WKWebView 由用户本人交互完成。
+- **尚未覆盖范围**：第一方 RSA 加密字段用途、`wss://<host>/wsapp/` 实时长连接、定位签到接口族（协议模板仅作逆向记录保留，客户端未接入）。
+
+---
+
+## 7. 合规声明
+
+- 本项目仅面向自有账号、自有设备与离线协议研究/演练环境；仓库不含任何真实账号、Cookie、Token 或签名证书，也不内置高校私有化子域名。
+- 不提供验证码自动识别、风控绕过或批量注册能力。
+- 签到数据属于教学过程数据，多账号代签可能违反学校与课程管理规定，请在使用前自行确认合规性。
