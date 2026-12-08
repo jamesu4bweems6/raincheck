@@ -1006,4 +1006,40 @@ class RainCheckStateParityTest {
         assertEquals(1, decoded.results.size)
         assertNull(decoded.results.first().refreshedAccount)
     }
+
+    @Test
+    fun defaultRetryCountMatchesIosAndDismissOverlayGuardsStaleId(): Unit = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        val engine = makeMockEngine { _ -> MockReply(200, """{"code":0}""") }
+        val client = HttpClient(engine) { expectSuccess = false }
+        val account = makeAccount(id = "acc-retry", label = "对齐测试")
+        val vm = RainCheckViewModel(
+            profile = profile,
+            accountStore = InMemoryAccountStore(listOf(account)),
+            historyStore = InMemoryCheckInHistoryStore(),
+            api = RainCheckApi(profile, client),
+            ioDispatcher = testDispatcher,
+        )
+
+        // 默认重试次数与 iOS CheckInOptions.maxAttemptsPerStrategy = 3 对齐
+        assertEquals(3, vm.uiState.value.retryCount)
+
+        // 扫码页浮层按 ID 精确防竞态关闭：旧 ID 不可误关新浮层，匹配 ID 或 null 可正常关闭
+        vm.openScanner()
+        vm.presentScannerSessionStatusNotification()
+        val firstNote = vm.uiState.value.scannerOverlayNotification
+        assertNotNull(firstNote)
+
+        vm.presentScannerSessionStatusNotification()
+        val secondNote = vm.uiState.value.scannerOverlayNotification
+        assertNotNull(secondNote)
+        assertTrue(firstNote!!.id != secondNote!!.id)
+
+        vm.dismissScannerOverlayNotification(expectedId = firstNote.id)
+        assertEquals(secondNote.id, vm.uiState.value.scannerOverlayNotification?.id)
+
+        vm.dismissScannerOverlayNotification(expectedId = secondNote.id)
+        assertNull(vm.uiState.value.scannerOverlayNotification)
+    }
 }

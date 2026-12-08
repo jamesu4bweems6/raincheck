@@ -14,7 +14,7 @@ object CredentialSanitizer {
         RegexOption.IGNORE_CASE,
     )
     private val kvSecretRedactRegex = Regex(
-        """\b(sessionid|sid|csrftoken|csrf_token|set-auth|authorization|cookie)\s*[:=]\s*(?!\[REDACTED\])[^;\s,"'}\]]+""",
+        """\b(sessionid|sid|csrftoken|csrf_token|set-auth|authorization|cookie)\s*[:=]\s*(?!\[REDACTED\])[^;\s,"'\}\]]+""",
         RegexOption.IGNORE_CASE,
     )
     private val jsonSecretRedactRegex = Regex(
@@ -22,7 +22,7 @@ object CredentialSanitizer {
         RegexOption.IGNORE_CASE,
     )
     private val urlSecretRedactRegex = Regex(
-        """([?&])(token|bearer|sessionid|sid|csrftoken|csrf_token|authorization|auth|cookie)=(?!\[REDACTED\])([^&#"'\s,}\];\\]*)""",
+        """([?&])(token|bearer|sessionid|sid|csrftoken|csrf_token|authorization|auth|cookie)=(?!\[REDACTED\])([^&#"'\s,\}\];\\]*)""",
         RegexOption.IGNORE_CASE,
     )
 

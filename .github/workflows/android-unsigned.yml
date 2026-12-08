@@ -99,13 +99,14 @@ jobs:
           set -euo pipefail
           python3 tools/check_artifacts.py profile-sync --root .
 
-      - name: Run core & CLI unit tests (--rerun + XML assertions)
+      - name: Run core, CLI & Android unit tests (--rerun + XML assertions)
         working-directory: ${{ steps.locate.outputs.dir }}
         run: |
           set -euo pipefail
-          ./gradlew :core:jvmTest --rerun :cli:test --rerun --console=plain
+          ./gradlew :core:jvmTest --rerun :cli:test --rerun :androidApp:testDebugUnitTest --rerun --console=plain
           python3 tools/check_artifacts.py junit-xml --dir core/build/test-results/jvmTest --min-tests 20
           python3 tools/check_artifacts.py junit-xml --dir cli/build/test-results/test --min-tests 4
+          python3 tools/check_artifacts.py junit-xml --dir androidApp/build/test-results/testDebugUnitTest --min-tests 10
 
       - name: Build CLI dist and run full E2E demo
         working-directory: ${{ steps.locate.outputs.dir }}

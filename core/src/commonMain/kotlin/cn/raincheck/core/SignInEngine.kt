@@ -972,7 +972,9 @@ class SignInEngine(
         }
         if (ticket.kind == TicketKind.LOGIN || ticket.raw.isBlank()) return false
         val wanted = options.strategyIds?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
-        if (wanted != null) return wanted.contains(APP_SCAN_STRATEGY_ID)
+        if (wanted != null) {
+            return wanted.contains(APP_SCAN_STRATEGY_ID) || wanted.contains(APP_SCAN_WEB_STRATEGY_ID)
+        }
         return !ticket.url.isNullOrBlank() || ticket.kind == TicketKind.UNKNOWN
     }
 

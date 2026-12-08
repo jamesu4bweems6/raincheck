@@ -383,7 +383,7 @@ fun QrScannerScreen(
                 usesDarkChrome = usesDarkChrome,
                 onTapStatusPill = vm::presentScannerSessionStatusNotification,
                 onCancelCheckIn = vm::cancelCheckIn,
-                onDismissNotification = vm::dismissScannerOverlayNotification,
+                onDismissNotification = { expectedId -> vm.dismissScannerOverlayNotification(expectedId) },
             )
 
             AnimatedVisibility(
@@ -809,7 +809,7 @@ private fun ScannerSessionOverlayHud(
     usesDarkChrome: Boolean,
     onTapStatusPill: () -> Unit,
     onCancelCheckIn: () -> Unit,
-    onDismissNotification: () -> Unit,
+    onDismissNotification: (String?) -> Unit,
 ) {
     val view = LocalView.current
     val total = state.scannerSessionTotalCount
@@ -821,7 +821,7 @@ private fun ScannerSessionOverlayHud(
         val activeNote = notification ?: return@LaunchedEffect
         performNotificationHaptic(view, activeNote.kind)
         delay(5_500L)
-        onDismissNotification()
+        onDismissNotification(activeNote.id)
     }
 
     Column(
@@ -862,7 +862,7 @@ private fun ScannerSessionOverlayHud(
                 FloatingNotificationCard(
                     note = note,
                     usesDarkChrome = usesDarkChrome,
-                    onDismiss = onDismissNotification,
+                    onDismiss = { onDismissNotification(note.id) },
                 )
             }
         }

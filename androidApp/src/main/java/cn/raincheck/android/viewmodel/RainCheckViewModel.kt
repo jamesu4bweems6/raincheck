@@ -51,7 +51,7 @@ data class RainCheckUiState(
     val dryRun: Boolean = false,
     val concurrency: Int = 4,
     val staggerMs: Long = 60L,
-    val retryCount: Int = 2,
+    val retryCount: Int = 3,
     val currentTicket: QrTicket? = null,
     val lastBatchTicket: QrTicket? = null,
     val lastBatchWasDryRun: Boolean = false,
@@ -408,8 +408,14 @@ class RainCheckViewModel(
         }
     }
 
-    fun dismissScannerOverlayNotification() {
-        _uiState.update { it.copy(scannerOverlayNotification = null) }
+    fun dismissScannerOverlayNotification(expectedId: String? = null) {
+        _uiState.update { state ->
+            if (expectedId != null && state.scannerOverlayNotification?.id != expectedId) {
+                state
+            } else {
+                state.copy(scannerOverlayNotification = null)
+            }
+        }
     }
 
     /** 在扫码页顶部点击状态胶囊时，按当前会话状态重新展示悬浮汇总。 */

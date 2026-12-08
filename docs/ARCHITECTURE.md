@@ -100,8 +100,8 @@
 | 维度 | Android 端（`androidApp/`） | iOS 端（`iosApp/`） | CLI（`cli/`） |
 |---|---|---|---|
 | **UI 框架** | Jetpack Compose + Material 3（极光毛玻璃风格，单 Activity + `ViewModel`/`StateFlow`） | SwiftUI · iOS 26/27 原生 Liquid Glass（`GlassEffectContainer` / `.glassEffect` + `#available(iOS 26.0, *)` 优雅降级） | JVM 命令行 |
-| **扫码实现** | AndroidX CameraX + ZXing Core（无 GMS 依赖、原生竖屏、防抖单次回调） | AVFoundation（串行队列隔离、即扫即停防双回调、支持横竖屏） | 命令行 `--qr` / `@文件` |
-| **自动签到保护** | 默认关闭，用户确认后触发 | 默认关闭（`autoSignOnScan = false`），防恶意码零点击外泄 | 显式执行 `signin` |
+| **扫码实现** | AndroidX CameraX + ZXing Core（无 GMS 依赖、连续会话扫码、双指/快捷变焦、点击对焦、相册图片扫码、同轮成功账号自动跳过） | AVFoundation（连续会话扫码、双指/快捷变焦、点击对焦、相册图片扫码、同轮成功账号自动跳过） | 命令行 `--qr` / `@文件` |
+| **交互与登录** | 先选账号后扫码自动发起并发签到；支持手机号验证码登录（含 WebView 腾讯/hCaptcha 兜底）与手动 Token/Cookie 导入 | 先选账号后扫码自动发起并发签到；支持手机号验证码登录（含 WKWebView 腾讯/hCaptcha 兜底）与手动 Token/Cookie 导入 | 显式执行 `signin` / `accounts import` |
 | **凭据存储** | Android Keystore `AES/GCM/NoPadding` 加密仓库 + 原子替换 + 坏文件备份 | iOS **Keychain**（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`）+ `.completeFileProtection` + 排除 iCloud 备份 | `ReentrantLock` + 原子文件替换 + `0600`/当前用户 ACL + 支持 `--token-stdin`/`RAINCHECK_TOKEN` |
 | **网络安全** | `network_security_config.xml` 全局强制 HTTPS，仅放行 `127.0.0.1`/`localhost`；`data_extraction_rules.xml` 排除凭据备份 | ATS 默认强制 HTTPS，仅开启 `NSAllowsLocalNetworking = true` 供本地 mock | 遵循账号/站点 scheme 配置 |
 | **报告导出安全** | 写入私有 `cacheDir/reports/` 通过 `FileProvider` 分享，零凭据 | `SignResult.CodingKeys` 永久排除 `refreshedAccount`，零凭据 | `--json` 仅导出轨迹摘要，零凭据 |
@@ -113,6 +113,7 @@
 | 层级 | 工具 / 靶标 | 验证内容 |
 |---|---|---|
 | **协议与引擎单测（JVM）** | `:core:jvmTest --rerun` + JUnit XML 断言（>= 20 用例、0 失败 0 跳过） | 自动加载真实 `protocol/vectors/qr_cases.json` 与 `protocol/profile.json`，覆盖解析、策略回退、`QR_URL_*` 恶意域阻断、`JsonNull`、会话回填、`ALREADY`、HTTP 200 鉴权、`DRY_RUN`、`LoginService` 全状态流转 |
+| **Android 端对齐单测（JVM）** | `:androidApp:testDebugUnitTest --rerun` + JUnit XML 断言（>= 10 用例、0 失败 0 跳过） | 覆盖先选账号后扫码、连续扫码去重、同轮成功账号跳过、持久化签到历史、脱敏 JSON 导出、Toast/浮层自动消失竞态保护 |
 | **iOS 原生单测** | `iosApp` `RainCheckTests`（GitHub Actions `macos-26` Simulator 运行） | 加载 `qr_cases.json` 与 `profile.json`，覆盖解析、策略回退、恶意域拦截、`JSONAssist` 布尔陷阱修复、导出 JSON 零凭据、`LoginService` |
 | **端到端离线验证** | `tools/demo.py` + `tools/mock_server.py` | 6 组完整场景：严格 Header/JSON/CSRF/签名拦截、8 账号并发 16 次真实策略回退、严格 `7 SUCCESS + 1 ALREADY`、Cookie+CSRF、会话回填、401 `AUTH_REQUIRED`、过期二维码立即中止 `TICKET_EXPIRED`、零请求 `DRY_RUN`、完整扫码与 4 位验证码登录链 |
 | **产物与未签名门禁** | `tools/check_artifacts.py` / `tools/verify.ps1` / GitHub Actions | 源码 + `cli.jar` + APK 内嵌协议 SHA-256 逐字节一致；APK 同时校验无 V1 与 V2/V3 签名块；IPA 校验无 `_CodeSignature` 与 `embedded.mobileprovision` |

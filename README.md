@@ -96,7 +96,7 @@ $cli = "cli\build\install\cli\bin\cli.bat"
 完整证据矩阵与风险披露请务必阅读 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。要点如下：
 
 - **IPA 1.3.6 静态实证**：核心生产域（`www`/`pro`/`changjiang`/`huanghe.yuketang.cn`、`www.xuetangx.com`，其中荷塘雨课堂对应 `pro.yuketang.cn`）、双载体鉴权、`Set-Auth`/`Set-Cookie`、移动端登录路由（`/api/v3/user/code/send`、`/api/v3/user/login/app`）、`/api/v3/lesson/checkin`、`/api/lesson/web_check_in`、`/wxapi/lesson_check_in`、`/api/v3/app/scan`、`dynamic_qr_error`、`app://yuketang` 等。
-- **Web 端协议适配**：统一采用 Web 请求头（`X-Client: web`、`xtbz: ykt`，学堂在线自动切换为 `xt`，动态同源 `Origin`/`Referer`）；iOS 端手机号验证码登录采用 Web PC 端 `/pc/login/send_sms_login_code/` 与 `/pc/login/verify_pwd_login/`（IPA 1.3.6 移动端对应 `/api/v3/user/code/send` + `/api/v3/user/login/app`），且 `authKeywords` 包含 `"登陆"` 与 `"unauthenticated"`。
+- **Web 端协议适配**：统一采用 Web 请求头（`X-Client: web`、`xtbz: ykt`，学堂在线自动切换为 `xt`，动态同源 `Origin`/`Referer`）；Android/iOS 双端手机号验证码登录均采用 Web PC 端 `/pc/login/send_sms_login_code/` 与 `/pc/login/verify_pwd_login/`（IPA 1.3.6 移动端对应 `/api/v3/user/code/send` + `/api/v3/user/login/app`），且 `authKeywords` 包含 `"登陆"` 与 `"unauthenticated"`。
 - **`⚠️ 未实网验证（外部桌面脚本推断）`**：CLI/Android 扫码登录 4 端点轮询链、动态码 `c/t/s/v` 参数语义及 `source=14/5/1` 请求体均在 IPA 中 0 命中，未经实网抓包验证。
 - **尚未覆盖 / 未决风险**：第一方 1024-bit RSA 加密字段用途、`wss://<host>/wsapp/` 实时长连接、腾讯/hCaptcha 验证码挑战、静态未验证的运行期 TLS 校验，以及未接入的定位签到接口族。
 

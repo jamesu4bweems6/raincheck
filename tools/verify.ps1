@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     RainCheck end-to-end verification:
-    Protocol Sync -> Core Unit Tests -> CLI Dist -> E2E Demo -> Unsigned APK -> iOS Integrity -> Workspace Hygiene.
+    Protocol Sync -> Core/CLI/Android Unit Tests -> CLI Dist -> E2E Demo -> Unsigned APK -> iOS Integrity -> Workspace Hygiene.
 
 .DESCRIPTION
     All checks run completely offline against a local mock server; no real Yuketang endpoints are contacted.
@@ -118,6 +118,13 @@ try {
     }
 
     if (-not $SkipAndroid) {
+        Step 'Android JVM unit tests (--rerun + JUnit XML >= 10)' {
+            & .\gradlew.bat :androidApp:testDebugUnitTest --rerun --console=plain
+            if ($LASTEXITCODE -ne 0) { throw "gradlew :androidApp:testDebugUnitTest failed (exit=$LASTEXITCODE)" }
+            & $py tools\check_artifacts.py junit-xml --dir androidApp\build\test-results\testDebugUnitTest --min-tests 10
+            if ($LASTEXITCODE -ne 0) { throw "Android JUnit XML assertion failed (exit=$LASTEXITCODE)" }
+        }
+
         Step 'Android unsigned release APK (V1 + V2/V3 + embedded profile)' {
             & .\gradlew.bat :androidApp:assembleRelease --console=plain
             if ($LASTEXITCODE -ne 0) { throw "gradlew :androidApp:assembleRelease failed (exit=$LASTEXITCODE)" }

@@ -136,6 +136,9 @@ class QrParserTest {
 
     @Test
     fun `Template 递归渲染 JsonArray 保留浮点数值并对路径段编码且杜绝 JsonNull`() {
+        // Android ICU4C 严格要求字符类外 `{` 和 `}` 均转义，避免桌面 JVM 通过但真机 `<clinit>` 崩。
+        assertEquals("""\{([A-Za-z0-9_]+)\}""", Template.PLACEHOLDER_PATTERN)
+
         val vars = Template.varsOf(
             "lessonId" to "123/../../admin?x=1",
             "lat" to 39.99125,

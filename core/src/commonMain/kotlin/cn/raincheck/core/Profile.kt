@@ -303,7 +303,10 @@ class ProtocolException(message: String) : IllegalStateException(message)
 
 /** 模板渲染：`{lessonId}`、`{c}` 等占位符。整串就是一个占位符时保留原始 JSON 类型。 */
 object Template {
-    private val placeholder = Regex("\\{([A-Za-z0-9_]+)}")
+    // Android ART 底层使用 ICU4C 正则引擎，字符类外的 `{` 与 `}` 必须成对转义，
+    // 否则会在 `<clinit>` 抛 PatternSyntaxException 导致后续报 NoClassDefFoundError: cn.raincheck.core.Template。
+    internal const val PLACEHOLDER_PATTERN = """\{([A-Za-z0-9_]+)\}"""
+    private val placeholder = Regex(PLACEHOLDER_PATTERN)
 
     fun render(text: String, vars: Map<String, JsonElement>): String =
         placeholder.replace(text) { m ->
