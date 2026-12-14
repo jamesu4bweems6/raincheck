@@ -120,6 +120,9 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
     var enabled: Bool
     var createdAt: Int64
     var lastOkAt: Int64?
+    var lastRenewedAt: Int64?
+    var credentialExpiresAt: Int64?
+    var lastRenewalError: String?
     var userId: String?
     var note: String
 
@@ -134,6 +137,9 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
         enabled: Bool = true,
         createdAt: Int64 = RainCheckTime.nowMillis(),
         lastOkAt: Int64? = nil,
+        lastRenewedAt: Int64? = nil,
+        credentialExpiresAt: Int64? = nil,
+        lastRenewalError: String? = nil,
         userId: String? = nil,
         note: String = ""
     ) {
@@ -147,6 +153,9 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
         self.enabled = enabled
         self.createdAt = createdAt
         self.lastOkAt = lastOkAt
+        self.lastRenewedAt = lastRenewedAt
+        self.credentialExpiresAt = credentialExpiresAt
+        self.lastRenewalError = lastRenewalError
         self.userId = userId
         self.note = note
     }
@@ -159,6 +168,23 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
         let hasBearer = !(bearer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasSession = !(sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         return hasBearer || hasSession
+    }
+
+    var effectiveLastAliveAt: Int64? {
+        switch (lastRenewedAt, lastOkAt) {
+        case let (r?, o?):
+            return max(r, o)
+        case let (r?, nil):
+            return r
+        case let (nil, o?):
+            return o
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    var isAuthInvalidated: Bool {
+        !(lastRenewalError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
     var authKindLabel: String {

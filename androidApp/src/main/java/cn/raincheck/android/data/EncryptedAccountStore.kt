@@ -54,8 +54,11 @@ interface AccountStoring : AccountRepository {
         clearingStaleBearer: String? = null,
     ): Account?
 
-    /** 单调递增记录账号最近一次签到/校验成功时间戳。 */
+    /** 单调递增记录账号最近一次签到/校验成功时间戳，并清除过期错误标记。 */
     fun recordLastOkAt(id: String, timestampMs: Long): Account?
+
+    /** 记录账号凭据失效原因（仅当账号存在时更新，绝不复活已删除账号）。 */
+    fun recordRenewalFailure(id: String, errorMessage: String): Account?
 
     fun dismissStorageError()
 }
@@ -108,12 +111,33 @@ internal fun mergeAccountSessionFields(
         existing.lastOkAt
     }
 
+    val existingLastRenewed = existing.lastRenewedAt ?: 0L
+    val incomingLastRenewed = updated.lastRenewedAt
+    val nextLastRenewedAt = if (incomingLastRenewed != null && incomingLastRenewed > existingLastRenewed) {
+        incomingLastRenewed
+    } else {
+        existing.lastRenewedAt
+    }
+
+    val nextExpiresAt = updated.credentialExpiresAt ?: existing.credentialExpiresAt
+    val nextRenewalError = if (
+        updated.lastRenewalError == null &&
+        (incomingLastRenewed != null || incomingLastOk != null || refreshedBearer != null || !updated.sessionId.isNullOrBlank())
+    ) {
+        null
+    } else {
+        existing.lastRenewalError
+    }
+
     return existing.copy(
         label = nextLabel,
         bearer = nextBearer,
         sessionId = nextSessionId,
         csrfToken = nextCsrfToken,
         lastOkAt = nextLastOkAt,
+        lastRenewedAt = nextLastRenewedAt,
+        credentialExpiresAt = nextExpiresAt,
+        lastRenewalError = nextRenewalError,
         userId = nextUserId,
         enabled = existing.enabled,
     )
@@ -199,8 +223,25 @@ class InMemoryAccountStore(
         val index = list.indexOfFirst { it.id == id }
         if (index < 0) return null
         val existing = list[index]
-        if (timestampMs <= (existing.lastOkAt ?: 0L)) return existing
-        val updated = existing.copy(lastOkAt = timestampMs)
+        val nextLastOk = maxOf(timestampMs, existing.lastOkAt ?: 0L)
+        val updated = existing.copy(
+            lastOkAt = nextLastOk,
+            lastRenewalError = null,
+        )
+        if (updated == existing) return existing
+        list[index] = updated
+        _accounts.value = list
+        updated
+    }
+
+    override fun recordRenewalFailure(id: String, errorMessage: String): Account? = synchronized(lock) {
+        val list = _accounts.value.toMutableList()
+        val index = list.indexOfFirst { it.id == id }
+        if (index < 0) return null
+        val existing = list[index]
+        val sanitized = errorMessage.trim().take(180).ifEmpty { "登录凭据已失效" }
+        if (existing.lastRenewalError == sanitized) return existing
+        val updated = existing.copy(lastRenewalError = sanitized)
         list[index] = updated
         _accounts.value = list
         updated
@@ -325,8 +366,26 @@ class EncryptedAccountStore(context: Context) : AccountStoring {
         val index = list.indexOfFirst { it.id == id }
         if (index < 0) return null
         val existing = list[index]
-        if (timestampMs <= (existing.lastOkAt ?: 0L)) return existing
-        val updated = existing.copy(lastOkAt = timestampMs)
+        val nextLastOk = maxOf(timestampMs, existing.lastOkAt ?: 0L)
+        val updated = existing.copy(
+            lastOkAt = nextLastOk,
+            lastRenewalError = null,
+        )
+        if (updated == existing) return existing
+        list[index] = updated
+        writeLocked(list)
+        _accounts.value = list
+        updated
+    }
+
+    override fun recordRenewalFailure(id: String, errorMessage: String): Account? = synchronized(lock) {
+        val list = readLocked().toMutableList()
+        val index = list.indexOfFirst { it.id == id }
+        if (index < 0) return null
+        val existing = list[index]
+        val sanitized = errorMessage.trim().take(180).ifEmpty { "登录凭据已失效" }
+        if (existing.lastRenewalError == sanitized) return existing
+        val updated = existing.copy(lastRenewalError = sanitized)
         list[index] = updated
         writeLocked(list)
         _accounts.value = list

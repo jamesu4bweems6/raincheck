@@ -2,7 +2,10 @@ package cn.raincheck.android
 
 import cn.raincheck.android.data.FallbackProfile
 import cn.raincheck.android.data.FileCheckInHistoryStore
+import cn.raincheck.android.data.AutoRenewalScheduling
+import cn.raincheck.android.data.AutoRenewalSettings
 import cn.raincheck.android.data.InMemoryAccountStore
+import cn.raincheck.android.data.InMemoryAutoRenewalSettingsStore
 import cn.raincheck.android.data.ReportExporter
 import cn.raincheck.android.viewmodel.NavTab
 import cn.raincheck.android.viewmodel.RainCheckViewModel
@@ -1041,5 +1044,77 @@ class RainCheckStateParityTest {
 
         vm.dismissScannerOverlayNotification(expectedId = secondNote.id)
         assertNull(vm.uiState.value.scannerOverlayNotification)
+    }
+
+    @Test
+    fun autoRenewalRotatesCredentialsMarksExpiredSyncsSchedulerAndRespectsPause(): Unit = runBlocking {
+        val requests = AtomicInteger(0)
+        val engine = makeMockEngine { request ->
+            requests.incrementAndGet()
+            val auth = request.headers[HttpHeaders.Authorization].orEmpty()
+            if (auth.contains("tok-expired")) {
+                MockReply(401, """{"code":40100,"msg":"登录态已失效"}""")
+            } else {
+                MockReply(
+                    status = 200,
+                    body = """{"code":0,"msg":"ok","data":{"id":"u1001","name":"张三"}}""",
+                    headers = listOf(
+                        "set-auth" to "Bearer tok-rotated-android",
+                        HttpHeaders.SetCookie to "sessionid=sid-rotated-android; Max-Age=604800; Path=/",
+                    ),
+                )
+            }
+        }
+
+        val settingsStore = InMemoryAutoRenewalSettingsStore(
+            AutoRenewalSettings(enabled = true, intervalHours = 6),
+        )
+        var lastScheduled: AutoRenewalSettings? = null
+        val scheduler = AutoRenewalScheduling { lastScheduled = it }
+        val accountStore = InMemoryAccountStore(
+            listOf(
+                makeAccount(id = "acc-ok", label = "账号1", bearer = "tok-old"),
+                makeAccount(id = "acc-bad", label = "账号2", bearer = "tok-expired"),
+            ),
+        )
+        val client = HttpClient(engine) { expectSuccess = false }
+        val vm = RainCheckViewModel(
+            profile = profile,
+            accountStore = accountStore,
+            historyStore = InMemoryCheckInHistoryStore(),
+            api = RainCheckApi(profile, client),
+            ioDispatcher = Dispatchers.Unconfined,
+            autoRenewalSettingsStore = settingsStore,
+            autoRenewalScheduler = scheduler,
+        )
+
+        // 1) 前台自动续期：两个首次未续期账号均执行一次请求
+        vm.triggerAutoRenewalIfNeeded()
+        waitUntil { !vm.uiState.value.isRenewingAccounts && vm.uiState.value.lastAutoRenewalAt != null }
+        assertEquals(2, requests.get())
+
+        val refreshedOk = vm.uiState.value.accounts.first { it.id == "acc-ok" }
+        assertEquals("tok-rotated-android", refreshedOk.bearer)
+        assertEquals("sid-rotated-android", refreshedOk.sessionId)
+        assertNotNull(refreshedOk.lastRenewedAt)
+        assertNotNull(refreshedOk.credentialExpiresAt)
+        assertFalse(refreshedOk.isAuthInvalidated)
+
+        val expiredAcc = vm.uiState.value.accounts.first { it.id == "acc-bad" }
+        assertTrue(expiredAcc.isAuthInvalidated)
+
+        // 2) 调整间隔与暂停开关均会持久化并通知 JobScheduler
+        vm.setAutoRenewalIntervalHours(12)
+        assertEquals(12, settingsStore.load().intervalHours)
+        assertEquals(12, lastScheduled?.intervalHours)
+
+        vm.setAutoRenewalEnabled(false)
+        assertFalse(settingsStore.load().enabled)
+        assertEquals(false, lastScheduled?.enabled)
+
+        // 暂停后 triggerAutoRenewalIfNeeded 不发任何请求
+        val beforePaused = requests.get()
+        vm.triggerAutoRenewalIfNeeded()
+        assertEquals(beforePaused, requests.get())
     }
 }

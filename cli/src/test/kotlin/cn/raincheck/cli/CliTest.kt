@@ -78,6 +78,63 @@ class CliTest {
 
             val helpExit = runCli(arrayOf("signin", "--help"))
             assertEquals(0, helpExit)
+
+            val renewHelpExit = runCli(arrayOf("renew", "--help"))
+            assertEquals(0, renewHelpExit)
+
+            val badIntervalExit = runCli(
+                arrayOf("renew", "--interval-hours", "0", "--store", storeFile.path),
+            )
+            assertEquals(2, badIntervalExit)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `Store 续期写回清理失效 Bearer 并持久化失效错误`() {
+        val dir = Files.createTempDirectory("raincheck-cli-renew-store-").toFile()
+        try {
+            val file = File(dir, "accounts.json")
+            val store = Store(file)
+            val original = Account(
+                id = "acc-renew",
+                label = "雨课堂用户(0001)",
+                host = "pro.yuketang.cn",
+                scheme = "https",
+                bearer = "stale-bearer",
+                sessionId = "sid-long",
+            )
+            store.upsert(original)
+
+            // 模拟短期 Bearer 过期后通过 Cookie 完成续期
+            store.updateCredentialsPreservingHost(
+                refreshed = original.copy(
+                    host = "127.0.0.1:8787",
+                    scheme = "http",
+                    bearer = null,
+                    lastOkAt = 1_770_000_000_000L,
+                    lastRenewedAt = 1_770_000_000_000L,
+                    credentialExpiresAt = 1_770_604_800_000L,
+                    lastRenewalError = null,
+                ),
+                verifiedName = "张三",
+                clearingStaleBearer = "stale-bearer",
+            )
+            val after = store.load().single()
+            assertEquals("pro.yuketang.cn", after.host)
+            assertEquals("https", after.scheme)
+            assertEquals("张三", after.label)
+            assertEquals(null, after.bearer)
+            assertEquals("sid-long", after.sessionId)
+            assertEquals(1_770_000_000_000L, after.lastRenewedAt)
+            assertEquals(1_770_604_800_000L, after.credentialExpiresAt)
+            assertEquals(null, after.lastRenewalError)
+
+            store.recordRenewalFailure("acc-renew", "登录态已失效")
+            val failed = store.load().single()
+            assertTrue(failed.isAuthInvalidated)
+            assertEquals("登录态已失效", failed.lastRenewalError)
         } finally {
             dir.deleteRecursively()
         }

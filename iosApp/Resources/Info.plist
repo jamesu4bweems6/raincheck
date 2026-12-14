@@ -29,6 +29,14 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描雨课堂签到二维码；未授权相机时仍可通过粘贴链接完成签到。</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>cn.raincheck.ios.credential-refresh</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

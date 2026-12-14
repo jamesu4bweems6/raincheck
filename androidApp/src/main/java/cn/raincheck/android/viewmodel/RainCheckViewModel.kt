@@ -5,10 +5,17 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import cn.raincheck.android.RainCheckApp
 import cn.raincheck.android.data.AccountStoring
+import cn.raincheck.android.data.AutoRenewalScheduling
+import cn.raincheck.android.data.AutoRenewalSettings
+import cn.raincheck.android.data.AutoRenewalSettingsStoring
+import cn.raincheck.android.data.InMemoryAutoRenewalSettingsStore
+import cn.raincheck.android.data.NoOpAutoRenewalScheduler
 import cn.raincheck.android.data.ReportExporter
 import cn.raincheck.core.Account
+import cn.raincheck.core.ApiException
 import cn.raincheck.core.CheckInHistoryEntry
 import cn.raincheck.core.CheckInHistoryStoring
+import cn.raincheck.core.CredentialRenewalService
 import cn.raincheck.core.CredentialSanitizer
 import cn.raincheck.core.Edition
 import cn.raincheck.core.PhoneLoginClient
@@ -20,6 +27,7 @@ import cn.raincheck.core.ScannerOverlayNotification
 import cn.raincheck.core.SignInEngine
 import cn.raincheck.core.SignOptions
 import cn.raincheck.core.SignResult
+import cn.raincheck.core.SignState
 import cn.raincheck.core.TicketKind
 import cn.raincheck.core.nowMillis
 import cn.raincheck.core.randomId
@@ -62,6 +70,10 @@ data class RainCheckUiState(
     val checkInTotalCount: Int = 0,
     val activeBatchSkippedCount: Int = 0,
     val verifyingAccountIds: Set<String> = emptySet(),
+    val autoRenewalEnabled: Boolean = true,
+    val autoRenewalIntervalHours: Int = AutoRenewalSettings.DEFAULT_INTERVAL_HOURS,
+    val lastAutoRenewalAt: Long? = null,
+    val isRenewingAccounts: Boolean = false,
     val showScanner: Boolean = false,
     val isScannerSessionActive: Boolean = false,
     val scannerSessionSucceededAccountIds: Set<String> = emptySet(),
@@ -129,6 +141,8 @@ class RainCheckViewModel(
     },
     usedFallbackProfile: Boolean = false,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val autoRenewalSettingsStore: AutoRenewalSettingsStoring = InMemoryAutoRenewalSettingsStore(),
+    private val autoRenewalScheduler: AutoRenewalScheduling = NoOpAutoRenewalScheduler,
 ) : ViewModel() {
 
     /** 供 `viewModel<RainCheckViewModel>()` 默认自动实例化（从 [RainCheckApp] 获取进程级单例）。 */
@@ -143,12 +157,15 @@ class RainCheckViewModel(
         phoneLoginClient = app.phoneLoginClient,
         reportsDirProvider = { ReportExporter.reportsDir(app) },
         usedFallbackProfile = app.usedFallbackProfile,
+        autoRenewalSettingsStore = app.autoRenewalSettingsStore,
+        autoRenewalScheduler = app.autoRenewalScheduler,
     )
 
     private val runStateLock = Any()
     private val toastSeq = AtomicLong(0L)
 
     private var checkInJob: Job? = null
+    private var renewalJob: Job? = null
     private var toastJob: Job? = null
 
     private var activeCheckInRunId: String? = null
@@ -170,11 +187,15 @@ class RainCheckViewModel(
     init {
         val initialAccounts = accountStore.load()
         val initialHistory = historyStore.load().take(MAX_HISTORY_ENTRIES)
+        val initialRenewalSettings = autoRenewalSettingsStore.load()
         _uiState = MutableStateFlow(
             RainCheckUiState(
                 accounts = initialAccounts,
                 selectedAccountIds = initialAccounts.filter { it.enabled }.mapTo(LinkedHashSet()) { it.id },
                 history = initialHistory,
+                autoRenewalEnabled = initialRenewalSettings.enabled,
+                autoRenewalIntervalHours = initialRenewalSettings.intervalHours,
+                lastAutoRenewalAt = initialRenewalSettings.lastRunAt,
                 usedFallbackProfile = usedFallbackProfile,
                 storageError = accountStore.storageError.value,
             ),
@@ -191,6 +212,17 @@ class RainCheckViewModel(
                 _uiState.update { it.copy(storageError = err) }
             }
         }
+        viewModelScope.launch {
+            autoRenewalSettingsStore.settingsFlow.collect { settings ->
+                _uiState.update {
+                    it.copy(
+                        autoRenewalEnabled = settings.enabled,
+                        autoRenewalIntervalHours = settings.intervalHours,
+                        lastAutoRenewalAt = settings.lastRunAt,
+                    )
+                }
+            }
+        }
     }
 
     override fun onCleared() {
@@ -203,6 +235,8 @@ class RainCheckViewModel(
             activeRunDryRun = false
             activeRunPartialResults.clear()
         }
+        renewalJob?.cancel()
+        renewalJob = null
         toastJob?.cancel()
         toastJob = null
         super.onCleared()
@@ -1190,9 +1224,173 @@ class RainCheckViewModel(
                 throw ce
             } catch (t: Throwable) {
                 val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                if (t is ApiException.AuthFailed) {
+                    accountStore.recordRenewalFailure(id, detail)
+                    applyAccountPoolSnapshot(accountStore.accountsFlow.value)
+                }
                 showToast("验证失败：$detail", isError = true)
             } finally {
                 _uiState.update { it.copy(verifyingAccountIds = it.verifyingAccountIds - id) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 凭据自动续期
+
+    fun setAutoRenewalEnabled(enabled: Boolean) {
+        val updated = autoRenewalSettingsStore.setEnabled(enabled)
+        autoRenewalScheduler.syncSchedule(updated)
+        _uiState.update {
+            it.copy(
+                autoRenewalEnabled = updated.enabled,
+                autoRenewalIntervalHours = updated.intervalHours,
+                lastAutoRenewalAt = updated.lastRunAt,
+            )
+        }
+        if (enabled) {
+            showToast("已开启凭据自动续期（每 ${updated.intervalHours} 小时保活）")
+            triggerAutoRenewalIfNeeded()
+        } else {
+            showToast("已暂停凭据自动续期")
+        }
+    }
+
+    fun setAutoRenewalIntervalHours(hours: Int) {
+        val updated = autoRenewalSettingsStore.setIntervalHours(hours)
+        autoRenewalScheduler.syncSchedule(updated)
+        _uiState.update {
+            it.copy(
+                autoRenewalEnabled = updated.enabled,
+                autoRenewalIntervalHours = updated.intervalHours,
+                lastAutoRenewalAt = updated.lastRunAt,
+            )
+        }
+        showToast("自动续期间隔已设为每 ${updated.intervalHours} 小时")
+    }
+
+    /**
+     * 前台静默自动续期：仅在已开启自动续期、当前无签到/续期任务、且存在到期/临期/超间隔账号时发起请求。
+     */
+    fun triggerAutoRenewalIfNeeded() {
+        val state = _uiState.value
+        if (!state.autoRenewalEnabled || state.isRenewingAccounts || state.isCheckingIn) return
+        val settings = autoRenewalSettingsStore.load()
+        if (!settings.enabled) return
+        val policy = settings.toPolicy(includeDisabled = false)
+        val probeService = CredentialRenewalService(api = api)
+        val accounts = state.accounts
+        val anyDue = accounts.any { probeService.needsRenewal(it, policy = policy, force = false) }
+        if (!anyDue) return
+        launchRenewalBatch(force = false, silentWhenAllFresh = true)
+    }
+
+    /** 手动触发全部已启用账号立即续期。 */
+    fun renewAllAccounts(force: Boolean = true) {
+        val state = _uiState.value
+        if (state.isRenewingAccounts) return
+        val targets = state.accounts.filter { it.enabled && it.hasCredential }
+        if (targets.isEmpty()) {
+            showToast("没有已启用且配置凭据的账号", isError = true)
+            return
+        }
+        launchRenewalBatch(force = force, silentWhenAllFresh = false)
+    }
+
+    private fun launchRenewalBatch(force: Boolean, silentWhenAllFresh: Boolean) {
+        if (_uiState.value.isRenewingAccounts) return
+        val settings = autoRenewalSettingsStore.load()
+        val policy = settings.toPolicy(includeDisabled = false)
+        val accountsSnapshot = _uiState.value.accounts
+        val dueIds = run {
+            val checker = CredentialRenewalService(api = api)
+            accountsSnapshot
+                .filter { checker.needsRenewal(it, policy = policy, force = force) }
+                .mapTo(LinkedHashSet()) { it.id }
+        }
+        if (dueIds.isEmpty()) {
+            if (!silentWhenAllFresh) {
+                showToast("全部账号凭据均在有效保活窗口内")
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isRenewingAccounts = true,
+                verifyingAccountIds = it.verifyingAccountIds + dueIds,
+            )
+        }
+
+        renewalJob?.cancel()
+        renewalJob = viewModelScope.launch {
+            try {
+                val service = CredentialRenewalService(
+                    api = api,
+                    onAccountUpdated = { refreshed, verifiedName, clearedStaleBearer ->
+                        accountStore.updateSessionPreservingEnabled(
+                            updated = refreshed,
+                            verifiedName = verifiedName,
+                            clearingStaleBearer = clearedStaleBearer,
+                        )
+                    },
+                    onAccountAuthExpired = { accountId, errorMessage ->
+                        accountStore.recordRenewalFailure(accountId, errorMessage)
+                    },
+                )
+                val report = withContext(ioDispatcher) {
+                    service.renewAll(
+                        accounts = accountsSnapshot,
+                        policy = policy,
+                        force = force,
+                        onProgress = { partial ->
+                            _uiState.update { state ->
+                                state.copy(verifyingAccountIds = state.verifyingAccountIds - partial.accountId)
+                            }
+                        },
+                    )
+                }
+
+                if (report.renewedCount > 0 || report.authExpiredCount > 0) {
+                    val savedSettings = autoRenewalSettingsStore.recordLastRunAt(nowMillis())
+                    _uiState.update { it.copy(lastAutoRenewalAt = savedSettings.lastRunAt) }
+                }
+                applyAccountPoolSnapshot(accountStore.accountsFlow.value)
+
+                when {
+                    report.authExpiredCount > 0 -> showToast(
+                        message = if (report.renewedCount > 0) {
+                            "续期完成：${report.renewedCount} 个有效，${report.authExpiredCount} 个凭据已失效需重新登录"
+                        } else {
+                            "有 ${report.authExpiredCount} 个账号凭据已失效，请重新登录"
+                        },
+                        isError = true,
+                        durationMs = TOAST_DURATION_ERROR_MS,
+                    )
+                    report.networkErrorCount > 0 && !silentWhenAllFresh -> showToast(
+                        message = "续期完成：${report.renewedCount} 个有效，${report.networkErrorCount} 个网络异常",
+                        isError = true,
+                    )
+                    report.renewedCount > 0 && (!silentWhenAllFresh || report.rotatedCount > 0) -> {
+                        val rotateSuffix = if (report.rotatedCount > 0) "（${report.rotatedCount} 个已轮换新凭据）" else ""
+                        showToast("已续期 ${report.renewedCount} 个账号凭据$rotateSuffix")
+                    }
+                    !silentWhenAllFresh -> showToast("账号凭据已全部验证有效")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (!silentWhenAllFresh) {
+                    val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                    showToast("凭据续期失败：$detail", isError = true)
+                }
+            } finally {
+                _uiState.update {
+                    it.copy(
+                        isRenewingAccounts = false,
+                        verifyingAccountIds = it.verifyingAccountIds - dueIds,
+                    )
+                }
+                renewalJob = null
             }
         }
     }
@@ -1405,6 +1603,7 @@ class RainCheckViewModel(
             sessionId = cleanedSession,
             csrfToken = cleanedCsrf,
             createdAt = if (account.createdAt > 0L) account.createdAt else nowMillis(),
+            lastRenewalError = null,
             note = account.note.trim(),
         )
     }
@@ -1444,6 +1643,8 @@ class RainCheckViewModel(
         if (result.state.isSuccessLike) {
             val ts = if (result.timestampMs > 0L) result.timestampMs else nowMillis()
             accountStore.recordLastOkAt(result.accountId, ts)
+        } else if (result.state == SignState.AUTH_REQUIRED) {
+            accountStore.recordRenewalFailure(result.accountId, result.diagnosticReason)
         }
     }
 

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -77,6 +78,9 @@ import cn.raincheck.android.ui.theme.LiquidTheme
 import cn.raincheck.android.viewmodel.RainCheckUiState
 import cn.raincheck.android.viewmodel.RainCheckViewModel
 import cn.raincheck.core.Account
+import cn.raincheck.core.CredentialExpiryParser
+import cn.raincheck.core.RenewalPolicy
+import cn.raincheck.core.nowMillis
 
 private sealed interface AccountSheetRoute {
     data object PhoneLogin : AccountSheetRoute
@@ -214,6 +218,20 @@ fun AccountsScreen(
                                 onDismiss = vm::dismissStorageError,
                             )
                         }
+                    }
+
+                    item(key = "auto-renewal-card") {
+                        AutoRenewalControlCard(
+                            enabled = state.autoRenewalEnabled,
+                            intervalHours = state.autoRenewalIntervalHours,
+                            lastRunAt = state.lastAutoRenewalAt,
+                            isRenewing = state.isRenewingAccounts,
+                            expiredCount = state.accounts.count { it.enabled && it.isAuthInvalidated },
+                            hasRenewableAccounts = state.accounts.any { it.enabled && it.hasCredential },
+                            onToggleEnabled = vm::setAutoRenewalEnabled,
+                            onSelectIntervalHours = vm::setAutoRenewalIntervalHours,
+                            onRenewNow = { vm.renewAllAccounts(force = true) },
+                        )
                     }
 
                     item(key = "accounts-section-header") {
@@ -418,7 +436,9 @@ private fun AccountListRow(
     val colors = LiquidTheme.colors
     var showMenu by remember(account.id) { mutableStateOf(false) }
 
-    val isReady = account.enabled && account.hasCredential && account.lastOkAt != null
+    val isInvalidated = account.enabled && account.isAuthInvalidated
+    val isExpiringSoon = account.enabled && account.hasCredential && !isInvalidated && isAccountExpiringSoon(account)
+    val isReady = account.enabled && account.hasCredential && account.effectiveLastAliveAt != null && !isInvalidated && !isExpiringSoon
 
     Row(
         modifier = Modifier
@@ -487,6 +507,8 @@ private fun AccountListRow(
                     account = account,
                     isVerifying = isVerifying,
                     isReady = isReady,
+                    isInvalidated = isInvalidated,
+                    isExpiringSoon = isExpiringSoon,
                 )
 
                 Text(
@@ -615,16 +637,180 @@ private fun AccountListRow(
 }
 
 @Composable
+private fun AutoRenewalControlCard(
+    enabled: Boolean,
+    intervalHours: Int,
+    lastRunAt: Long?,
+    isRenewing: Boolean,
+    expiredCount: Int,
+    hasRenewableAccounts: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSelectIntervalHours: (Int) -> Unit,
+    onRenewNow: () -> Unit,
+) {
+    val colors = LiquidTheme.colors
+    LiquidElevatedCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = LiquidMetrics.cornerRadiusCard,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(if (enabled) colors.accentFill else colors.subtleSurface)
+                            .border(
+                                width = LiquidMetrics.hairlineWidth,
+                                color = if (enabled) colors.accentBorder else colors.hairline,
+                                shape = CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Autorenew,
+                            contentDescription = null,
+                            tint = if (enabled) colors.accent else colors.secondaryText,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "凭据自动续期",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.primaryText,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = when {
+                                expiredCount > 0 -> "有 $expiredCount 个账号凭据已失效，请重新登录"
+                                !enabled -> "已暂停前台与后台周期保活"
+                                lastRunAt != null -> "上次续期 ${formatRelativeMillis(lastRunAt)} · 每 ${intervalHours} 小时保活"
+                                else -> "启动与后台每 ${intervalHours} 小时自动滑动保活"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (expiredCount > 0) colors.destructive else colors.secondaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggleEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = colors.accent,
+                        checkedBorderColor = colors.accent,
+                        uncheckedThumbColor = if (colors.isDark) Color(0xFFD1D1D6) else Color.White,
+                        uncheckedTrackColor = colors.subtleSurface,
+                        uncheckedBorderColor = colors.hairline,
+                    ),
+                    modifier = Modifier.semantics {
+                        contentDescription = "开启凭据自动续期"
+                    },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RenewalPolicy.PRESET_INTERVAL_HOURS.forEach { preset ->
+                        val selected = intervalHours == preset
+                        LiquidCapsulePill(
+                            text = "${preset}h",
+                            foregroundColor = if (selected) colors.accent else colors.secondaryText,
+                            fillColor = if (selected) colors.accentFill else colors.subtleSurface,
+                            borderColor = if (selected) colors.accentBorder else colors.hairline,
+                            horizontalPadding = 10.dp,
+                            onClick = { onSelectIntervalHours(preset) },
+                        )
+                    }
+                }
+
+                LiquidCapsulePill(
+                    text = if (isRenewing) "续期中…" else "立即续期",
+                    foregroundColor = colors.accent,
+                    fillColor = colors.accentFill,
+                    borderColor = colors.accentBorder,
+                    enabled = !isRenewing && hasRenewableAccounts,
+                    onClick = onRenewNow,
+                )
+            }
+        }
+    }
+}
+
+private fun isAccountExpiringSoon(account: Account): Boolean {
+    val exp = account.credentialExpiresAt
+        ?: CredentialExpiryParser.parseJwtExpiryMillis(account.bearer)
+        ?: return false
+    return (exp - nowMillis()) <= RenewalPolicy.DEFAULT_RENEW_BEFORE_EXPIRY_MS
+}
+
+private fun formatRelativeMillis(timestampMs: Long): String {
+    val delta = (nowMillis() - timestampMs).coerceAtLeast(0L)
+    val minutes = delta / 60_000L
+    val hours = minutes / 60L
+    val days = hours / 24L
+    return when {
+        minutes < 1L -> "刚刚"
+        minutes < 60L -> "${minutes}分钟前"
+        hours < 24L -> "${hours}小时前"
+        else -> "${days}天前"
+    }
+}
+
+@Composable
 private fun AccountStatusBadge(
     account: Account,
     isVerifying: Boolean,
     isReady: Boolean,
+    isInvalidated: Boolean,
+    isExpiringSoon: Boolean,
 ) {
     val colors = LiquidTheme.colors
-    val emphasized = isReady && !isVerifying
-    val fgColor = if (emphasized) colors.accent else colors.secondaryText
-    val bgColor = if (emphasized) colors.accentFill else colors.subtleSurface
-    val borderColor = if (emphasized) colors.accentBorder else colors.hairline
+    val fgColor = when {
+        isVerifying -> colors.secondaryText
+        isInvalidated -> colors.destructive
+        isExpiringSoon -> colors.warning
+        isReady -> colors.accent
+        else -> colors.secondaryText
+    }
+    val bgColor = when {
+        isVerifying -> colors.subtleSurface
+        isInvalidated -> colors.destructiveFill
+        isExpiringSoon -> colors.warningFill
+        isReady -> colors.accentFill
+        else -> colors.subtleSurface
+    }
+    val borderColor = when {
+        isVerifying -> colors.hairline
+        isInvalidated -> colors.destructiveBorder
+        isExpiringSoon -> colors.warningBorder
+        isReady -> colors.accentBorder
+        else -> colors.hairline
+    }
 
     Row(
         modifier = Modifier
@@ -642,14 +828,14 @@ private fun AccountStatusBadge(
                 color = colors.secondaryText,
             )
             Text(
-                text = "验证中",
+                text = "续期中",
                 style = MaterialTheme.typography.labelSmall,
                 color = fgColor,
                 maxLines = 1,
             )
         } else {
             Text(
-                text = statusCaption(account),
+                text = statusCaption(account, isInvalidated = isInvalidated, isExpiringSoon = isExpiringSoon),
                 style = MaterialTheme.typography.labelSmall,
                 color = fgColor,
                 maxLines = 1,
@@ -658,10 +844,16 @@ private fun AccountStatusBadge(
     }
 }
 
-private fun statusCaption(account: Account): String = when {
+private fun statusCaption(
+    account: Account,
+    isInvalidated: Boolean,
+    isExpiringSoon: Boolean,
+): String = when {
     !account.enabled -> "已停用"
     !account.hasCredential -> "待验证"
-    account.lastOkAt != null -> "已就绪"
+    isInvalidated -> "需重新登录"
+    isExpiringSoon -> "即将过期"
+    account.effectiveLastAliveAt != null -> "已就绪"
     else -> "待验证"
 }
 

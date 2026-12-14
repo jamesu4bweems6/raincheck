@@ -3,9 +3,13 @@ package cn.raincheck.android
 import android.app.Application
 import android.util.Log
 import cn.raincheck.android.data.AccountStoring
+import cn.raincheck.android.data.AutoRenewalScheduling
+import cn.raincheck.android.data.AutoRenewalSettingsStoring
 import cn.raincheck.android.data.EncryptedAccountStore
 import cn.raincheck.android.data.FallbackProfile
 import cn.raincheck.android.data.FileCheckInHistoryStore
+import cn.raincheck.android.data.SharedPreferencesAutoRenewalSettingsStore
+import cn.raincheck.android.service.AndroidCredentialRenewalScheduler
 import cn.raincheck.core.CheckInHistoryStoring
 import cn.raincheck.core.PhoneLoginClient
 import cn.raincheck.core.ProtocolProfile
@@ -30,6 +34,10 @@ class RainCheckApp : Application() {
         private set
     lateinit var historyStore: CheckInHistoryStoring
         private set
+    lateinit var autoRenewalSettingsStore: AutoRenewalSettingsStoring
+        private set
+    lateinit var autoRenewalScheduler: AutoRenewalScheduling
+        private set
 
     /** assets 里的协议配置解析失败、退回内置完整配置时为 true。 */
     var usedFallbackProfile: Boolean = false
@@ -40,9 +48,12 @@ class RainCheckApp : Application() {
         instanceRef = this
         accountStore = EncryptedAccountStore(this)
         historyStore = FileCheckInHistoryStore(this)
+        autoRenewalSettingsStore = SharedPreferencesAutoRenewalSettingsStore(this)
+        autoRenewalScheduler = AndroidCredentialRenewalScheduler(this)
         profile = loadProfile()
         api = RainCheckApi(profile)
         phoneLoginClient = PhoneLoginClient(api)
+        autoRenewalScheduler.syncSchedule(autoRenewalSettingsStore.load())
         Log.i(
             TAG,
             "profile=${profile.name} editions=${profile.editions.size} endpoints=${profile.endpoints.size} " +

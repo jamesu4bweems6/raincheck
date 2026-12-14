@@ -88,10 +88,15 @@
   - 账号内部：严格串行执行策略链，避免单会话并发提交触发风控或竞争写回。
   - HTTP 连接池：JVM/Android OkHttp 显式配置 `Dispatcher(maxRequests = 64, maxRequestsPerHost = 32)` 并托管引擎生命周期，解除默认单域 5 并发瓶颈且 `api.close()` 无线程池泄漏；iOS Darwin/URLSession 禁用共享 `HTTPCookieStorage`（使用 `ephemeral` 会话），彻底杜绝多账号串 Cookie。
   - 取消传播：Kotlin 协程全链路重抛 `CancellationException`；iOS `AsyncSemaphore` 使用 `withTaskCancellationHandler` 支持任务取消。
-- **会话自愈（Session Refresh）**：
-  - 任一响应（含课堂发现与签到尝试）携带 `set-auth` / `Authorization` 或有效 `Set-Cookie`（忽略空值与 `Max-Age=0` 过期清理）时：
+- **会话自愈与自动续期（Session Refresh & Auto-Renewal）**：
+  - **被动自愈**：任一响应（含课堂发现与签到尝试）携带 `set-auth` / `Authorization` 或有效 `Set-Cookie`（忽略空值与 `Max-Age=0` 过期清理，同时提取正向 `Max-Age`/`Expires` 与 JWT `exp`）时：
     1. 立即合并到当前请求上下文的 `current` 账号对象，后续重试与后续策略立刻使用新凭据；
-    2. 仅在凭据实际变化时触发安全回写；回写时保留账号当前启用态，且绝不复活并发期间已被用户删除的账号。
+    2. 仅在凭据实际变化或有效期顺延时触发安全回写；回写时保留账号当前启用态，且绝不复活并发期间已被用户删除的账号。
+  - **主动自动续期（`CredentialRenewalService`）**：
+    - 依据 IPA 1.3.6 逆向结果（无独立 `/refresh` 接口），通过 `GET /api/v3/user/basic-info` 执行周期滑动保活与双载体自愈（默认每 6 小时或距 `credentialExpiresAt` 不足 24 小时触发，保鲜窗口内自动跳过，支持 `1h/6h/12h/24h` 可调）；
+    - **Android**：前台 `Lifecycle.Event.ON_START` 静默巡检 + 系统原生 `JobScheduler`（`CredentialRenewalJobService`，零第三方依赖、仅联网执行）周期后台保活 + 账号页开关/周期/一键立即续期；
+    - **iOS**：`scenePhase == .active` 静默巡检 + `BGTaskScheduler`（`cn.raincheck.ios.credential-refresh`）后台刷新 + 账号页开关/周期/一键立即续期；
+    - **CLI**：`raincheck renew [--force] [--interval-hours 6] [--watch] [--json report.json]` 支持单次巡检与守护进程模式，导出报告永久剥离明文凭据。
 
 ---
 

@@ -90,6 +90,7 @@ class World:
         self.strict_headers = self.default_strict_headers
         self.strict_csrf = self.default_strict_csrf
         self.refresh_session = self.default_refresh_session
+        self.refresh_basic_info = False
         self.ticket_ttl = self.default_ticket_ttl
         self.login_ttl = self.default_login_ttl
 
@@ -174,8 +175,8 @@ class World:
         self.sessions[new_token] = {"id": uid, "name": user["name"], "csrf": new_csrf}
         return [
             ("set-auth", f"Bearer {new_token}"),
-            ("Set-Cookie", f"sessionid={new_token}; Path=/; HttpOnly"),
-            ("Set-Cookie", f"csrftoken={new_csrf}; Path=/"),
+            ("Set-Cookie", f"sessionid={new_token}; Max-Age=604800; Path=/; HttpOnly"),
+            ("Set-Cookie", f"csrftoken={new_csrf}; Max-Age=604800; Path=/"),
         ]
 
 
@@ -448,6 +449,8 @@ class Handler(BaseHTTPRequestHandler):
                     WORLD.strict_csrf = bool(body["strictCsrf"])
                 if "refreshSession" in body:
                     WORLD.refresh_session = bool(body["refreshSession"])
+                if "refreshBasicInfo" in body:
+                    WORLD.refresh_basic_info = bool(body["refreshBasicInfo"])
                 return self._ok({"reset": True, "state": self._world_state()})
             if path == "/admin/lesson":
                 WORLD.lesson_id = str(body.get("lessonId") or WORLD.lesson_id)
@@ -670,13 +673,15 @@ class Handler(BaseHTTPRequestHandler):
         user, _, err, status = self._authenticate(require_csrf=False)
         if user is None:
             return self._fail(40100 if status == 401 else 40301, err or "未登录", status=status)
+        extra_headers = WORLD.issue_refreshed_session(user) if WORLD.refresh_basic_info else None
         return self._ok(
             {
                 "id": user["id"],
                 "name": user["name"],
                 "universityId": 1,
                 "identityId": 1,
-            }
+            },
+            headers=extra_headers,
         )
 
     # ------------------------------------------------------------------ 课堂

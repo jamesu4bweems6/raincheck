@@ -112,6 +112,11 @@ struct AccountsView: View {
     private var accountListView: some View {
         List {
             Section {
+                autoRenewalCard
+                    .listRowBackground(LiquidPalette.elevatedSurface(colorScheme))
+            }
+
+            Section {
                 ForEach(store.accounts) { account in
                     accountRow(account)
                         .listRowBackground(LiquidPalette.elevatedSurface(colorScheme))
@@ -220,9 +225,142 @@ struct AccountsView: View {
         .scrollContentBackground(.hidden)
     }
 
+    private var autoRenewalCard: some View {
+        let expiredCount = store.accounts.filter { $0.enabled && $0.isAuthInvalidated }.count
+        let hasRenewable = store.accounts.contains { $0.enabled && $0.hasCredential }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(store.autoRenewalEnabled ? LiquidPalette.accent : LiquidPalette.secondaryText)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        store.autoRenewalEnabled
+                            ? LiquidPalette.accent.opacity(colorScheme == .dark ? 0.16 : 0.10)
+                            : LiquidPalette.subtleSurface(colorScheme),
+                        in: Circle()
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("凭据自动续期")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(LiquidPalette.primaryText)
+
+                    Text(autoRenewalSubtitle(expiredCount: expiredCount))
+                        .font(.caption2)
+                        .foregroundStyle(expiredCount > 0 ? Color.red : LiquidPalette.secondaryText)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { store.autoRenewalEnabled },
+                        set: { store.setAutoRenewalEnabled($0) }
+                    )
+                )
+                .labelsHidden()
+                .tint(LiquidPalette.accent)
+                .accessibilityLabel("开启凭据自动续期")
+            }
+
+            HStack(spacing: 6) {
+                ForEach(RenewalPolicy.presetIntervalHours, id: \.self) { preset in
+                    let selected = store.autoRenewalIntervalHours == preset
+                    Button {
+                        store.setAutoRenewalIntervalHours(preset)
+                    } label: {
+                        Text("\(preset)h")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(selected ? LiquidPalette.accent : LiquidPalette.secondaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                selected
+                                    ? LiquidPalette.accent.opacity(colorScheme == .dark ? 0.18 : 0.12)
+                                    : LiquidPalette.subtleSurface(colorScheme),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    Task {
+                        await store.renewAllAccounts(force: true)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if store.isRenewingAccounts {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text(store.isRenewingAccounts ? "续期中" : "立即续期")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(LiquidPalette.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(
+                        LiquidPalette.accent.opacity(colorScheme == .dark ? 0.18 : 0.12),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isRenewingAccounts || !hasRenewable)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func autoRenewalSubtitle(expiredCount: Int) -> String {
+        if expiredCount > 0 {
+            return "有 \(expiredCount) 个账号凭据已失效，请重新登录"
+        }
+        if !store.autoRenewalEnabled {
+            return "已暂停前台与后台周期保活"
+        }
+        if let lastRun = store.lastAutoRenewalAt {
+            return "上次续期 \(formatRelativeMillis(lastRun)) · 每 \(store.autoRenewalIntervalHours) 小时保活"
+        }
+        return "启动与后台每 \(store.autoRenewalIntervalHours) 小时自动滑动保活"
+    }
+
+    private func formatRelativeMillis(_ timestampMs: Int64) -> String {
+        let delta = max(0, RainCheckTime.nowMillis() - timestampMs)
+        let minutes = delta / 60_000
+        let hours = minutes / 60
+        let days = hours / 24
+        if minutes < 1 {
+            return "刚刚"
+        } else if minutes < 60 {
+            return "\(minutes)分钟前"
+        } else if hours < 24 {
+            return "\(hours)小时前"
+        } else {
+            return "\(days)天前"
+        }
+    }
+
+    private func isAccountExpiringSoon(_ account: Account) -> Bool {
+        guard let exp = account.credentialExpiresAt
+            ?? CredentialExpiryParser.parseJwtExpiryMillis(account.bearer) else {
+            return false
+        }
+        return (exp - RainCheckTime.nowMillis()) <= RenewalPolicy.defaultRenewBeforeExpiryMs
+    }
+
     private func accountRow(_ account: Account) -> some View {
         let isVerifying = store.verifyingAccountIds.contains(account.id)
-        let isReady = account.enabled && account.hasCredential && account.lastOkAt != nil
+        let isInvalidated = account.enabled && account.isAuthInvalidated
+        let isExpiringSoon = account.enabled && account.hasCredential && !isInvalidated && isAccountExpiringSoon(account)
+        let isReady = account.enabled && account.hasCredential && account.effectiveLastAliveAt != nil && !isInvalidated && !isExpiringSoon
 
         return HStack(spacing: 12) {
             Image(systemName: account.enabled ? "person.crop.circle.fill" : "person.crop.circle")
@@ -259,7 +397,13 @@ struct AccountsView: View {
                     .truncationMode(.middle)
 
                 HStack(spacing: 6) {
-                    accountStatusBadge(for: account, isVerifying: isVerifying, isReady: isReady)
+                    accountStatusBadge(
+                        for: account,
+                        isVerifying: isVerifying,
+                        isReady: isReady,
+                        isInvalidated: isInvalidated,
+                        isExpiringSoon: isExpiringSoon
+                    )
 
                     Text(account.authKindLabel)
                         .font(.caption2)
@@ -285,46 +429,70 @@ struct AccountsView: View {
     }
 
     @ViewBuilder
-    private func accountStatusBadge(for account: Account, isVerifying: Bool, isReady: Bool) -> some View {
+    private func accountStatusBadge(
+        for account: Account,
+        isVerifying: Bool,
+        isReady: Bool,
+        isInvalidated: Bool,
+        isExpiringSoon: Bool
+    ) -> some View {
+        let fgColor: Color = {
+            if isVerifying { return LiquidPalette.secondaryText }
+            if isInvalidated { return Color.red }
+            if isExpiringSoon { return Color.orange }
+            if isReady { return LiquidPalette.accent }
+            return LiquidPalette.secondaryText
+        }()
+        let bgColor: Color = {
+            if isVerifying { return LiquidPalette.subtleSurface(colorScheme) }
+            if isInvalidated { return Color.red.opacity(colorScheme == .dark ? 0.18 : 0.10) }
+            if isExpiringSoon { return Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.10) }
+            if isReady { return LiquidPalette.accent.opacity(colorScheme == .dark ? 0.16 : 0.10) }
+            return LiquidPalette.subtleSurface(colorScheme)
+        }()
+        let borderColor: Color = {
+            if isVerifying { return LiquidPalette.hairline(colorScheme) }
+            if isInvalidated { return Color.red.opacity(colorScheme == .dark ? 0.34 : 0.24) }
+            if isExpiringSoon { return Color.orange.opacity(colorScheme == .dark ? 0.34 : 0.24) }
+            if isReady { return LiquidPalette.accent.opacity(colorScheme == .dark ? 0.28 : 0.20) }
+            return LiquidPalette.hairline(colorScheme)
+        }()
+
         HStack(spacing: 4) {
             if isVerifying {
                 ProgressView()
                     .controlSize(.mini)
-                Text("验证中")
+                Text("续期中")
             } else {
-                Text(statusCaption(for: account))
+                Text(statusCaption(for: account, isInvalidated: isInvalidated, isExpiringSoon: isExpiringSoon))
             }
         }
         .font(.caption2.weight(.medium))
-        .foregroundStyle(isReady && !isVerifying ? LiquidPalette.accent : LiquidPalette.secondaryText)
+        .foregroundStyle(fgColor)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(
-            isReady && !isVerifying
-                ? LiquidPalette.accent.opacity(colorScheme == .dark ? 0.16 : 0.10)
-                : LiquidPalette.subtleSurface(colorScheme),
-            in: Capsule()
-        )
+        .background(bgColor, in: Capsule())
         .overlay {
             Capsule()
-                .strokeBorder(
-                    isReady && !isVerifying
-                        ? LiquidPalette.accent.opacity(colorScheme == .dark ? 0.28 : 0.20)
-                        : LiquidPalette.hairline(colorScheme),
-                    lineWidth: 0.5
-                )
+                .strokeBorder(borderColor, lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
     }
 
-    private func statusCaption(for account: Account) -> String {
+    private func statusCaption(for account: Account, isInvalidated: Bool, isExpiringSoon: Bool) -> String {
         if !account.enabled {
             return "已停用"
         }
         if !account.hasCredential {
             return "待验证"
         }
-        if account.lastOkAt != nil {
+        if isInvalidated {
+            return "需重新登录"
+        }
+        if isExpiringSoon {
+            return "即将过期"
+        }
+        if account.effectiveLastAliveAt != nil {
             return "已就绪"
         }
         return "待验证"

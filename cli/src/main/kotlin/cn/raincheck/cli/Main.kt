@@ -2,12 +2,16 @@ package cn.raincheck.cli
 
 import cn.raincheck.core.Account
 import cn.raincheck.core.AccountRepository
+import cn.raincheck.core.CredentialRenewalService
 import cn.raincheck.core.Edition
 import cn.raincheck.core.LoginService
 import cn.raincheck.core.LoginState
 import cn.raincheck.core.ProtocolProfile
 import cn.raincheck.core.QrParser
 import cn.raincheck.core.RainCheckApi
+import cn.raincheck.core.RenewalBatchReport
+import cn.raincheck.core.RenewalPolicy
+import cn.raincheck.core.RenewalState
 import cn.raincheck.core.SignInEngine
 import cn.raincheck.core.SignOptions
 import cn.raincheck.core.SignResult
@@ -92,6 +96,7 @@ internal suspend fun runCli(args: Array<String>): Int {
             "parse" -> parseCommand(options, profile)
             "accounts" -> accountsCommand(options, store, profile)
             "login" -> loginCommand(options, store, profile, apiLazy.value)
+            "renew" -> renewCommand(options, store, profile, apiLazy.value)
             "signin" -> signinCommand(options, store, profile, apiLazy.value)
             "context" -> contextCommand(options, store, profile, apiLazy.value)
             "probe" -> probeCommand(options, store, profile, apiLazy.value)
@@ -145,6 +150,28 @@ private fun printHelp(subcommand: String?) {
             说明: 发起扫码登录，轮询扫码与验证码状态，成功后写入账号池。
             """.trimIndent(),
         )
+        "renew" -> println(
+            """
+            用法: raincheck renew [选项]
+
+            选项:
+              --force             忽略保活窗口，强制续期全部目标账号
+              --interval-hours N  自动续期保活间隔小时数 1..168（默认 6）
+              --concurrency N     并发数 1..16（默认 3）
+              --stagger MS        账号错开延迟毫秒 0..5000（默认 150）
+              --retries N         瞬态网络错误最大尝试次数 1..5（默认 2）
+              --only A,B          仅续期指定标签的账号
+              --all               同时包含已停用账号
+              --watch             守护模式：按周期持续执行自动续期
+              --watch-minutes N   守护模式每轮检查间隔分钟数 1..1440（默认 60）
+              --host HOST         临时覆盖请求主机（绝不污染落盘的 accounts.json）
+              --scheme SCHEME     临时覆盖协议（https/http，绝不污染落盘的 accounts.json）
+              --json PATH         输出脱敏续期报告 JSON（不含明文凭据）
+
+            说明: 基于官方 GET /api/v3/user/basic-info 滑动保活并吸收 Set-Auth / Set-Cookie 轮换新凭据，
+                  遇短期 Bearer 失效时自动回退 Cookie 自愈清理旧 Bearer。
+            """.trimIndent(),
+        )
         "signin" -> println(
             """
             用法: raincheck signin --qr <二维码文本|@文件> [选项]
@@ -190,6 +217,8 @@ private fun printHelp(subcommand: String?) {
                                         [--edition ID] [--host HOST] [--scheme https|http]
               raincheck accounts remove --id ID
               raincheck login [--edition ID] [--host HOST] [--label NAME] 扫码登录并写入账号池
+              raincheck renew [--force] [--interval-hours 6] [--watch] [--json renew.json]
+                              自动续期/保活账号池凭据并回写服务端轮换的新会话
               raincheck context [--id ID]                  查看账号当前进行中的课堂
               raincheck probe --method POST --path /api/v3/lesson/checkin --body '{"lessonId":"1","source":1}'
                               [--id 账号ID] [--host HOST] [--query "a=b&c=d"]   原始报文实验室
@@ -237,15 +266,23 @@ private fun accountsCommand(options: Options, store: Store, profile: ProtocolPro
                 println("账号池为空。用 accounts import 或 login 添加。")
                 return 0
             }
-            println(String.format("%-38s %-12s %-22s %-6s %s", "ID", "标签", "站点", "启用", "凭据"))
+            println(String.format("%-38s %-12s %-22s %-6s %-10s %s", "ID", "标签", "站点", "启用", "凭据状态", "凭据"))
             accounts.forEach { a ->
+                val statusText = when {
+                    !a.enabled -> "已停用"
+                    !a.hasCredential -> "未配置"
+                    a.isAuthInvalidated -> "需重新登录"
+                    a.effectiveLastAliveAt != null -> "有效"
+                    else -> "待验证"
+                }
                 println(
                     String.format(
-                        "%-38s %-12s %-22s %-6s %s",
+                        "%-38s %-12s %-22s %-6s %-10s %s",
                         a.id,
                         a.label,
                         "${a.scheme}://${a.host}",
                         if (a.enabled) "是" else "否",
+                        statusText,
                         a.maskedCredential(),
                     ),
                 )
@@ -389,6 +426,122 @@ private suspend fun loginCommand(
     }
     System.err.println("等待扫码超时")
     return 1
+}
+
+private suspend fun renewCommand(
+    options: Options,
+    store: Store,
+    profile: ProtocolProfile,
+    api: RainCheckApi,
+): Int {
+    val force = options.has("force")
+    val includeDisabled = options.has("all")
+    val watch = options.has("watch")
+    val intervalHours = parseIntOption(options, "interval-hours", defaultValue = 6, range = 1..168)
+    val watchMinutes = parseIntOption(options, "watch-minutes", defaultValue = 60, range = 1..1440)
+    val concurrency = parseIntOption(options, "concurrency", defaultValue = 3, range = 1..16)
+    val staggerMs = parseLongOption(options, "stagger", defaultValue = 150L, range = 0L..5_000L)
+    val retries = parseIntOption(options, "retries", defaultValue = 2, range = 1..5)
+    val hostOverride = options.value("host")
+    val schemeOverride = options.value("scheme")
+    val onlyLabels = options.value("only")?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
+
+    val policy = RenewalPolicy(
+        enabled = true,
+        intervalMs = intervalHours.toLong() * 3_600_000L,
+        concurrency = concurrency,
+        staggerMs = staggerMs,
+        maxAttempts = retries,
+        includeDisabled = includeDisabled,
+    )
+
+    val service = CredentialRenewalService(
+        api = api,
+        onAccountUpdated = { refreshed, verifiedName, clearedStaleBearer ->
+            store.updateCredentialsPreservingHost(
+                refreshed = refreshed,
+                verifiedName = verifiedName,
+                clearingStaleBearer = clearedStaleBearer,
+            )
+        },
+        onAccountAuthExpired = { accountId, errorMessage ->
+            store.recordRenewalFailure(accountId, errorMessage)
+        },
+    )
+
+    suspend fun runOnce(roundForce: Boolean): Int {
+        var accounts = store.load()
+        if (hostOverride != null || schemeOverride != null) {
+            accounts = accounts.map { acc ->
+                val targetHost = hostOverride ?: acc.host
+                val targetScheme = schemeOverride
+                    ?: (if (hostOverride != null) profile.editionForHost(hostOverride)?.scheme else null)
+                    ?: acc.scheme
+                acc.copy(host = targetHost, scheme = targetScheme)
+            }
+        }
+        if (!onlyLabels.isNullOrEmpty()) {
+            accounts = accounts.filter { onlyLabels.contains(it.label) }
+        }
+        if (accounts.isEmpty()) {
+            throw CliUsageException("账号池为空（或 --only 未匹配到任何账号），无法续期")
+        }
+
+        val report = service.renewAll(accounts, policy = policy, force = roundForce)
+        println(String.format("%-4s %-14s %-12s %-8s %s", "  ", "账号", "状态", "轮换", "消息"))
+        report.results.forEach { r ->
+            val badge = when (r.state) {
+                RenewalState.RENEWED -> "OK"
+                RenewalState.SKIPPED_FRESH, RenewalState.SKIPPED_DISABLED -> "SKIP"
+                RenewalState.AUTH_EXPIRED -> "EXP"
+                RenewalState.NO_CREDENTIAL, RenewalState.NETWORK_ERROR -> "NG"
+            }
+            println(
+                String.format(
+                    "%-4s %-14s %-12s %-8s %s",
+                    badge,
+                    r.label,
+                    r.state.displayTitle,
+                    if (r.rotated) "已轮换" else "-",
+                    r.message.take(64),
+                ),
+            )
+        }
+        println()
+        println(
+            "续期完成: 成功 ${report.renewedCount}（轮换 ${report.rotatedCount}） / " +
+                "跳过 ${report.skippedCount} / 凭据失效 ${report.authExpiredCount} / 异常 ${report.networkErrorCount}",
+        )
+
+        options.value("json")?.let { path ->
+            val outFile = File(path)
+            outFile.parentFile?.mkdirs()
+            outFile.writeText(
+                json.encodeToString(RenewalBatchReport.serializer(), report.withoutCredentials()),
+                StandardCharsets.UTF_8,
+            )
+            println("续期报告已写入 $path（已脱敏，不含凭据）")
+        }
+
+        return if (report.authExpiredCount > 0 || report.networkErrorCount > 0) 1 else 0
+    }
+
+    if (!watch) {
+        return runOnce(force)
+    }
+
+    println("进入自动续期守护模式：保活间隔 ${intervalHours} 小时，每 ${watchMinutes} 分钟巡检一次（Ctrl+C 退出）")
+    var firstRound = true
+    while (true) {
+        val code = runCatching { runOnce(roundForce = firstRound && force) }
+            .onFailure { err -> System.err.println("本轮巡检异常: ${err.message}") }
+            .getOrDefault(1)
+        firstRound = false
+        if (code != 0) {
+            System.err.println("本轮存在凭据失效或网络异常，将在 ${watchMinutes} 分钟后继续巡检")
+        }
+        delay(watchMinutes.toLong() * 60_000L)
+    }
 }
 
 private suspend fun probeCommand(
@@ -738,20 +891,72 @@ internal class Store(private val path: File) : AccountRepository {
     }
 
     /** 仅更新已存在账号的会话材料与活跃时间戳，保留落盘的 host/scheme/enabled 等原始配置。 */
-    fun updateCredentialsPreservingHost(refreshed: Account) = lock.withLock {
+    fun updateCredentialsPreservingHost(
+        refreshed: Account,
+        verifiedName: String? = null,
+        clearingStaleBearer: String? = null,
+    ) = lock.withLock {
         val list = loadLocked().toMutableList()
         val index = list.indexOfFirst { it.id == refreshed.id }
         if (index < 0) return@withLock
         val original = list[index]
+        val nextSessionId = refreshed.sessionId?.takeIf { it.isNotBlank() } ?: original.sessionId
+        val hasValidSession = !nextSessionId.isNullOrBlank()
+        val refreshedBearer = refreshed.bearer?.takeIf { it.isNotBlank() }
+        val nextBearer = when {
+            refreshedBearer != null -> refreshedBearer
+            clearingStaleBearer != null && original.bearer == clearingStaleBearer && hasValidSession -> null
+            else -> original.bearer
+        }
+        val refreshedOk = refreshed.lastOkAt
+        val originalOk = original.lastOkAt
+        val nextLastOkAt = when {
+            refreshedOk != null && originalOk != null -> maxOf(refreshedOk, originalOk)
+            else -> refreshedOk ?: originalOk
+        }
+        val refreshedRenewed = refreshed.lastRenewedAt
+        val originalRenewed = original.lastRenewedAt
+        val nextLastRenewedAt = when {
+            refreshedRenewed != null && originalRenewed != null -> maxOf(refreshedRenewed, originalRenewed)
+            else -> refreshedRenewed ?: originalRenewed
+        }
+        val nextExpiresAt = refreshed.credentialExpiresAt ?: original.credentialExpiresAt
+        val trimmedName = verifiedName?.trim()?.takeIf { it.isNotEmpty() }
+        val nextLabel = if (trimmedName != null && Account.isPlaceholderLabel(original.label)) {
+            trimmedName
+        } else {
+            original.label
+        }
         val merged = original.copy(
-            bearer = refreshed.bearer?.takeIf { it.isNotBlank() } ?: original.bearer,
-            sessionId = refreshed.sessionId?.takeIf { it.isNotBlank() } ?: original.sessionId,
+            label = nextLabel,
+            bearer = nextBearer,
+            sessionId = nextSessionId,
             csrfToken = refreshed.csrfToken?.takeIf { it.isNotBlank() } ?: original.csrfToken,
-            lastOkAt = refreshed.lastOkAt ?: original.lastOkAt,
+            lastOkAt = nextLastOkAt,
+            lastRenewedAt = nextLastRenewedAt,
+            credentialExpiresAt = nextExpiresAt,
+            lastRenewalError = if (refreshed.lastRenewalError == null && (refreshed.lastRenewedAt != null || refreshed.lastOkAt != null)) {
+                null
+            } else {
+                original.lastRenewalError
+            },
             userId = refreshed.userId ?: original.userId,
         )
         if (merged != original) {
             list[index] = merged
+            saveLocked(list)
+        }
+    }
+
+    /** 记录凭据续期/鉴权失效原因，供 CLI 列表与后续巡检识别。 */
+    fun recordRenewalFailure(id: String, errorMessage: String) = lock.withLock {
+        val list = loadLocked().toMutableList()
+        val index = list.indexOfFirst { it.id == id }
+        if (index < 0) return@withLock
+        val original = list[index]
+        val sanitized = errorMessage.trim().take(180).ifEmpty { "登录凭据已失效" }
+        if (original.lastRenewalError != sanitized) {
+            list[index] = original.copy(lastRenewalError = sanitized)
             saveLocked(list)
         }
     }
@@ -919,6 +1124,9 @@ internal class Options(args: List<String>) {
             "dry-run",
             "token-stdin",
             "no-stop-expired",
+            "force",
+            "watch",
+            "all",
             "help",
             "h",
         )

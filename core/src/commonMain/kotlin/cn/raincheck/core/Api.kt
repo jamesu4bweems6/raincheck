@@ -41,31 +41,44 @@ internal fun createHttpClient(): HttpClient = createPlatformHttpClient {
     }
 }
 
-/** 服务端回填的会话材料（`set-auth` 头、Set-Cookie）。 */
+/** 服务端回填的会话材料（`set-auth` 头、Set-Cookie 及其过期时间）。 */
 data class AuthUpdate(
     val bearer: String? = null,
     val sessionId: String? = null,
     val csrfToken: String? = null,
+    val expiresAt: Long? = null,
 ) {
     val isEmpty: Boolean
-        get() = bearer.isNullOrBlank() && sessionId.isNullOrBlank() && csrfToken.isNullOrBlank()
+        get() = bearer.isNullOrBlank() && sessionId.isNullOrBlank() && csrfToken.isNullOrBlank() && expiresAt == null
 
     /**
-     * 将新会话材料合入账号；仅在 [markOk] 为 true（成功响应）时刷新 [Account.lastOkAt]，
+     * 将新会话材料合入账号；仅在 [markOk] 为 true（成功响应）时刷新 [Account.lastOkAt] 并清除过期错误标记，
      * 避免失败响应误刷活跃时间戳。
      */
-    fun applyTo(account: Account, markOk: Boolean = false): Account = account.copy(
-        bearer = bearer?.takeIf { it.isNotBlank() } ?: account.bearer,
-        sessionId = sessionId?.takeIf { it.isNotBlank() } ?: account.sessionId,
-        csrfToken = csrfToken?.takeIf { it.isNotBlank() } ?: account.csrfToken,
-        lastOkAt = if (markOk) nowMillis() else account.lastOkAt,
-    )
+    fun applyTo(account: Account, markOk: Boolean = false): Account {
+        val nextBearer = bearer?.takeIf { it.isNotBlank() } ?: account.bearer
+        val nextSession = sessionId?.takeIf { it.isNotBlank() } ?: account.sessionId
+        val nextCsrf = csrfToken?.takeIf { it.isNotBlank() } ?: account.csrfToken
+        val inferredExpiresAt = expiresAt
+            ?: CredentialExpiryParser.parseJwtExpiryMillis(bearer?.takeIf { it.isNotBlank() })
+            ?: account.credentialExpiresAt
+        val now = if (markOk) nowMillis() else null
+        return account.copy(
+            bearer = nextBearer,
+            sessionId = nextSession,
+            csrfToken = nextCsrf,
+            lastOkAt = now ?: account.lastOkAt,
+            credentialExpiresAt = inferredExpiresAt,
+            lastRenewalError = if (markOk) null else account.lastRenewalError,
+        )
+    }
 }
 
 internal data class ExtractedResponseAuth(
     val bearer: String?,
     val sessionId: String?,
     val csrfToken: String?,
+    val expiresAt: Long?,
     val responseCookies: Map<String, String>,
 )
 
@@ -137,9 +150,18 @@ class RainCheckApi(
         val name = data?.firstNonBlankString("name", "userName", "nickname", "username")
         val userId = data?.firstNonBlankString("id", "userId", "user_id")
 
+        val now = nowMillis()
         val baseRefreshed = finalResult.auth?.applyTo(activeAccount, markOk = true) ?: activeAccount
+        val resolvedExpiresAt = finalResult.auth?.expiresAt
+            ?: CredentialExpiryParser.inferExpiresAtMillis(
+                cookieExpiresAt = baseRefreshed.credentialExpiresAt,
+                bearer = baseRefreshed.bearer,
+            )
         val refreshed = baseRefreshed.copy(
-            lastOkAt = nowMillis(),
+            lastOkAt = now,
+            lastRenewedAt = now,
+            credentialExpiresAt = resolvedExpiresAt,
+            lastRenewalError = null,
             userId = userId ?: baseRefreshed.userId,
             label = if (name != null && Account.isPlaceholderLabel(baseRefreshed.label)) {
                 name
@@ -475,7 +497,9 @@ class RainCheckApi(
         val responseCookies = linkedMapOf<String, String>()
         val rejectedCookieNames = mutableSetOf<String>()
         var sessionId: String? = null
+        var sessionExpiresAt: Long? = null
         var csrf: String? = null
+        val extractionNow = nowMillis()
 
         val setCookieHeaders = response.headers.getAll(HttpHeaders.SetCookie).orEmpty()
         setCookieHeaders.forEach { rawHeader ->
@@ -488,16 +512,40 @@ class RainCheckApi(
                 val lowerName = name.lowercase()
                 val value = pair.substring(idx + 1).trim().trim('"')
 
-                // 忽略 Max-Age<=0 或明确过期的清 Cookie 响应头
-                val isDeletion = segments.drop(1).any { attr ->
+                // 忽略 Max-Age<=0 或明确过期的清 Cookie 响应头，同时提取正向 Max-Age / Expires
+                var isDeletion = false
+                var entryMaxAgeExpiresAt: Long? = null
+                var entryHeaderExpiresAt: Long? = null
+                for (attr in segments.drop(1)) {
                     val eq = attr.indexOf('=')
-                    if (eq <= 0) return@any false
+                    if (eq <= 0) continue
                     val attrName = attr.substring(0, eq).trim().lowercase()
                     val attrVal = attr.substring(eq + 1).trim().trim('"')
                     when (attrName) {
-                        "max-age" -> (attrVal.toLongOrNull() ?: 1L) <= 0L
-                        "expires" -> attrVal.contains("1970") || attrVal.contains("1969")
-                        else -> false
+                        "max-age" -> {
+                            val seconds = attrVal.toLongOrNull()
+                            if (seconds != null) {
+                                if (seconds <= 0L) {
+                                    isDeletion = true
+                                } else {
+                                    entryMaxAgeExpiresAt = extractionNow + seconds * 1000L
+                                }
+                            }
+                        }
+                        "expires" -> {
+                            if (attrVal.contains("1970") || attrVal.contains("1969")) {
+                                isDeletion = true
+                            } else {
+                                val parsedExp = CredentialExpiryParser.parseHttpDateMillis(attrVal)
+                                if (parsedExp != null) {
+                                    if (parsedExp <= extractionNow) {
+                                        isDeletion = true
+                                    } else {
+                                        entryHeaderExpiresAt = parsedExp
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if (isDeletion || value.isEmpty() || value.equals("deleted", ignoreCase = true)) {
@@ -510,7 +558,14 @@ class RainCheckApi(
 
                 when {
                     name.equals(csrfCookieName, ignoreCase = true) -> csrf = value
-                    sessionCookieNames.any { it.equals(name, ignoreCase = true) } -> sessionId = value
+                    sessionCookieNames.any { it.equals(name, ignoreCase = true) } -> {
+                        sessionId = value
+                        // RFC 6265: Max-Age 优先于 Expires
+                        val cookieExp = entryMaxAgeExpiresAt ?: entryHeaderExpiresAt
+                        if (cookieExp != null) {
+                            sessionExpiresAt = cookieExp
+                        }
+                    }
                 }
             }
         }
@@ -538,21 +593,31 @@ class RainCheckApi(
             }
         }
 
+        val effectiveExpiresAt = CredentialExpiryParser.inferExpiresAtMillis(
+            cookieExpiresAt = sessionExpiresAt,
+            bearer = bearer,
+        )
+
         return ExtractedResponseAuth(
             bearer = bearer,
             sessionId = sessionId,
             csrfToken = csrf,
+            expiresAt = effectiveExpiresAt,
             responseCookies = responseCookies,
         )
     }
 
     private fun toAuthUpdate(extracted: ExtractedResponseAuth, account: Account?): AuthUpdate? {
-        // 只在确实产生非空变更时返回，避免无意义地反复写存储
+        // 只在确实产生非空变更（或服务端显式顺延过期时间）时返回，避免无意义地反复写存储
         val effectiveBearer = extracted.bearer?.takeIf { it != account?.bearer }
         val effectiveSession = extracted.sessionId?.takeIf { it != account?.sessionId }
         val effectiveCsrf = extracted.csrfToken?.takeIf { it != account?.csrfToken }
-        return if (effectiveBearer != null || effectiveSession != null || effectiveCsrf != null) {
-            AuthUpdate(effectiveBearer, effectiveSession, effectiveCsrf)
+        val effectiveExpires = extracted.expiresAt?.takeIf { newExp ->
+            val currentExp = account?.credentialExpiresAt
+            currentExp == null || newExp > currentExp
+        }
+        return if (effectiveBearer != null || effectiveSession != null || effectiveCsrf != null || effectiveExpires != null) {
+            AuthUpdate(effectiveBearer, effectiveSession, effectiveCsrf, effectiveExpires)
         } else {
             null
         }

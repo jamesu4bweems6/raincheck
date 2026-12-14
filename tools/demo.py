@@ -596,7 +596,7 @@ def main() -> int:
         print("  -> OK（pre-info -> scanned -> confirmed -> set-auth/Set-Cookie -> basic-info 200）")
 
         # 6) 4 位验证码登录链（need_code -> login-with-code -> basic-info）
-        print("\n[6/6] 验证 4 位验证码登录链（need_code -> login-with-code -> basic-info）...")
+        print("\n[6/7] 验证 4 位验证码登录链（need_code -> login-with-code -> basic-info）...")
         run_cli_login_flow(
             port=args.port,
             tmp=tmp,
@@ -609,6 +609,85 @@ def main() -> int:
         )
         print("  -> OK（need_code -> login-with-code -> set-auth/Set-Cookie -> basic-info 200）")
 
+        # 7) 登录凭据自动续期闭环（滑动保活、轮换落盘、保鲜窗口跳过、--force、失效告警与脱敏报告）
+        print("\n[7/7] 验证登录凭据自动续期（renew 轮换 / 保鲜跳过 / --force / 失效检测 / 脱敏导出）...")
+        http("POST", "/admin/reset", {"refreshSession": True, "refreshBasicInfo": True, "strictHeaders": True, "strictCsrf": True})
+        renew_store = tmp / "accounts_renew.json"
+        run_cli(
+            [
+                "accounts", "import",
+                "--label", "续期账号-u1005",
+                "--token", "token-u1005",
+                "--host", f"127.0.0.1:{args.port}",
+                "--scheme", "http",
+            ],
+            renew_store,
+            profile_path=profile_override,
+            expect_rc=0,
+        )
+        run_cli(
+            [
+                "accounts", "import",
+                "--label", "续期失效账号",
+                "--token", "expired-renew-token",
+                "--host", f"127.0.0.1:{args.port}",
+                "--scheme", "http",
+            ],
+            renew_store,
+            profile_path=profile_override,
+            expect_rc=0,
+        )
+        renew_report_path = tmp / "renew_report.json"
+        run_cli(
+            ["renew", "--interval-hours", "6", "--json", str(renew_report_path)],
+            renew_store,
+            profile_path=profile_override,
+            expect_rc=1,  # 含 1 个失效账号返回 1
+        )
+        renew_report_raw = renew_report_path.read_text(encoding="utf-8")
+        renew_report = json.loads(renew_report_raw)
+        by_label = {r["label"]: r for r in renew_report["results"]}
+        assert by_label["续期账号-u1005"]["state"] == "RENEWED" and by_label["续期账号-u1005"]["rotated"] is True, (
+            f"预期有效账号续期并轮换，实际: {by_label}"
+        )
+        assert by_label["续期失效账号"]["state"] == "AUTH_EXPIRED", (
+            f"预期失效账号判 AUTH_EXPIRED，实际: {by_label}"
+        )
+        stored_after_renew = {a["label"]: a for a in json.loads(renew_store.read_text(encoding="utf-8"))}
+        rotated_bearer = stored_after_renew["续期账号-u1005"]["bearer"]
+        assert rotated_bearer.startswith("refreshed-u1005-"), f"续期后应落盘新凭据，实际: {rotated_bearer}"
+        assert stored_after_renew["续期账号-u1005"].get("lastRenewedAt"), "续期后应写入 lastRenewedAt"
+        assert stored_after_renew["续期账号-u1005"].get("credentialExpiresAt"), "续期后应写入 credentialExpiresAt"
+        assert stored_after_renew["续期失效账号"].get("lastRenewalError"), "失效账号应记录 lastRenewalError"
+        assert rotated_bearer not in renew_report_raw and "refreshedAccount" not in renew_report_raw, (
+            "续期导出报告绝不得泄露明文凭据"
+        )
+
+        # 仅选有效账号二次执行（未 --force）：应命中保鲜窗口，/api/v3/user/basic-info 零新增请求
+        before_skip = http("GET", "/admin/state")["data"]["pathCounts"].get("GET /api/v3/user/basic-info", 0)
+        skip_report_path = tmp / "renew_skip.json"
+        run_cli(
+            ["renew", "--only", "续期账号-u1005", "--interval-hours", "6", "--json", str(skip_report_path)],
+            renew_store,
+            profile_path=profile_override,
+            expect_rc=0,
+        )
+        after_skip = http("GET", "/admin/state")["data"]["pathCounts"].get("GET /api/v3/user/basic-info", 0)
+        assert after_skip == before_skip, f"新鲜账号应跳过网络请求（before={before_skip}, after={after_skip}）"
+        skip_report = json.loads(skip_report_path.read_text(encoding="utf-8"))
+        assert skip_report["results"][0]["state"] == "SKIPPED_FRESH"
+
+        # --force 强制二次续期：应再次轮换新凭据
+        run_cli(
+            ["renew", "--only", "续期账号-u1005", "--force"],
+            renew_store,
+            profile_path=profile_override,
+            expect_rc=0,
+        )
+        stored_after_force = {a["label"]: a for a in json.loads(renew_store.read_text(encoding="utf-8"))}
+        assert stored_after_force["续期账号-u1005"]["bearer"] != rotated_bearer, "--force 应触发二次轮换"
+        print("  -> OK（滑动续期轮换、Max-Age 落盘、保鲜跳过零请求、--force 轮换、失效告警与脱敏导出全部实证）")
+
         # 确认 mock server 日志中无未捕获异常堆栈
         if log_file is not None:
             log_file.flush()
@@ -618,7 +697,7 @@ def main() -> int:
                 f"mock server 日志出现未捕获异常堆栈:\n{server_log[-2000:]}"
             )
 
-        print("\n[PASS] 全部 6 组端到端场景（策略回退 / 严格 ALREADY / Cookie+CSRF / 401 / 过期中止 / 零请求 dry-run / 扫码与验证码登录 / 会话回填）验证通过")
+        print("\n[PASS] 全部 7 组端到端场景（策略回退 / 严格 ALREADY / Cookie+CSRF / 401 / 过期中止 / 零请求 dry-run / 扫码与验证码登录 / 凭据自动续期）验证通过")
         return 0
     except AssertionError as exc:
         print(f"\n[FAIL] 断言失败: {exc}")

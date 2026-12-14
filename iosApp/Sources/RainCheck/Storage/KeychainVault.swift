@@ -170,6 +170,9 @@ final class KeychainVault: AccountVaulting, @unchecked Sendable {
         let enabled: Bool
         let createdAt: Int64
         let lastOkAt: Int64?
+        let lastRenewedAt: Int64?
+        let credentialExpiresAt: Int64?
+        let lastRenewalError: String?
         let userId: String?
         let note: String
     }
@@ -253,6 +256,9 @@ final class KeychainVault: AccountVaulting, @unchecked Sendable {
                 enabled: record.enabled,
                 createdAt: record.createdAt,
                 lastOkAt: record.lastOkAt,
+                lastRenewedAt: record.lastRenewedAt,
+                credentialExpiresAt: record.credentialExpiresAt,
+                lastRenewalError: record.lastRenewalError,
                 userId: record.userId,
                 note: record.note
             )
@@ -290,6 +296,9 @@ final class KeychainVault: AccountVaulting, @unchecked Sendable {
                 enabled: account.enabled,
                 createdAt: account.createdAt,
                 lastOkAt: account.lastOkAt,
+                lastRenewedAt: account.lastRenewedAt,
+                credentialExpiresAt: account.credentialExpiresAt,
+                lastRenewalError: account.lastRenewalError,
                 userId: account.userId,
                 note: account.note
             )

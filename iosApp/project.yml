@@ -47,6 +47,10 @@ targets:
       properties:
         CFBundleDisplayName: "雨课堂签到"
         NSCameraUsageDescription: "用于扫描雨课堂签到二维码；未授权相机时仍可通过粘贴链接完成签到。"
+        BGTaskSchedulerPermittedIdentifiers:
+          - cn.raincheck.ios.credential-refresh
+        UIBackgroundModes:
+          - fetch
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         UILaunchScreen: {}

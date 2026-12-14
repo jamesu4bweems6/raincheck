@@ -82,6 +82,9 @@ data class Account(
     val enabled: Boolean = true,
     val createdAt: Long = 0L,
     val lastOkAt: Long? = null,
+    val lastRenewedAt: Long? = null,
+    val credentialExpiresAt: Long? = null,
+    val lastRenewalError: String? = null,
     val userId: String? = null,
     val note: String = "",
 ) {
@@ -89,6 +92,17 @@ data class Account(
 
     val hasCredential: Boolean
         get() = !bearer.isNullOrBlank() || !sessionId.isNullOrBlank()
+
+    /** 最近一次确认凭据有效的时刻（取 `lastRenewedAt` 与 `lastOkAt` 的较大值）。 */
+    val effectiveLastAliveAt: Long?
+        get() = when {
+            lastRenewedAt != null && lastOkAt != null -> maxOf(lastRenewedAt, lastOkAt)
+            else -> lastRenewedAt ?: lastOkAt
+        }
+
+    /** 最近一次续期/校验是否明确判定凭据失效，需要重新登录。 */
+    val isAuthInvalidated: Boolean
+        get() = !lastRenewalError.isNullOrBlank()
 
     val authKindLabel: String
         get() {

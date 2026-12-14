@@ -1,22 +1,24 @@
 import Foundation
 
-/// 服务端响应回填的会话凭据增量（`set-auth` / `authorization` / `Set-Cookie`）。
+/// 服务端响应回填的会话凭据增量（`set-auth` / `authorization` / `Set-Cookie` 及其过期时间）。
 struct AuthUpdate: Equatable, Sendable {
     let bearer: String?
     let sessionId: String?
     let csrfToken: String?
+    let expiresAt: Int64?
 
-    init(bearer: String? = nil, sessionId: String? = nil, csrfToken: String? = nil) {
+    init(bearer: String? = nil, sessionId: String? = nil, csrfToken: String? = nil, expiresAt: Int64? = nil) {
         self.bearer = bearer
         self.sessionId = sessionId
         self.csrfToken = csrfToken
+        self.expiresAt = expiresAt
     }
 
     var isEmpty: Bool {
         let bEmpty = bearer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
         let sEmpty = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
         let cEmpty = csrfToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-        return bEmpty && sEmpty && cEmpty
+        return bEmpty && sEmpty && cEmpty && expiresAt == nil
     }
 
     func apply(to account: Account, markOk: Bool = false) -> Account {
@@ -30,8 +32,16 @@ struct AuthUpdate: Equatable, Sendable {
         if let csrfToken, !csrfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updated.csrfToken = csrfToken
         }
+        if let expiresAt, expiresAt > 0 {
+            updated.credentialExpiresAt = expiresAt
+        } else if let bearer,
+                  !bearer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let jwtExp = CredentialExpiryParser.parseJwtExpiryMillis(bearer) {
+            updated.credentialExpiresAt = jwtExp
+        }
         if markOk {
             updated.lastOkAt = RainCheckTime.nowMillis()
+            updated.lastRenewalError = nil
         }
         return updated
     }
@@ -236,8 +246,18 @@ final class RainCheckClient: Sendable {
         let name = finalResult.firstNonBlankDataString("name", "userName", "nickname", "username")
         let userId = finalResult.firstNonBlankDataString("id", "userId", "user_id")
 
+        let now = RainCheckTime.nowMillis()
         var refreshed = finalResult.authUpdate?.apply(to: activeAccount, markOk: true) ?? activeAccount
-        refreshed.lastOkAt = RainCheckTime.nowMillis()
+        refreshed.lastOkAt = now
+        refreshed.lastRenewedAt = now
+        refreshed.lastRenewalError = nil
+        if let resolvedExp = finalResult.authUpdate?.expiresAt
+            ?? CredentialExpiryParser.inferExpiresAtMillis(
+                cookieExpiresAt: refreshed.credentialExpiresAt,
+                bearer: refreshed.bearer
+            ) {
+            refreshed.credentialExpiresAt = resolvedExp
+        }
         if let userId {
             refreshed.userId = userId
         }
@@ -821,21 +841,30 @@ final class RainCheckClient: Sendable {
 
         var responseCookies: [String: String] = [:]
         var extractedSessionId: String?
+        var extractedSessionExpiresAt: Int64?
         var extractedCsrf: String?
         var rejectedCookieNames: Set<String> = []
 
         let parsedCookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: responseURL)
         let now = Date()
+        let nowMs = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
         for cookie in parsedCookies {
+            var maxAgeExpMs: Int64?
             if let maxAgeRaw = cookie.properties?[.maximumAge] as? String,
-               let maxAge = Int(maxAgeRaw),
-               maxAge <= 0 {
-                rejectedCookieNames.insert(cookie.name.lowercased())
-                continue
+               let maxAge = Int64(maxAgeRaw) {
+                if maxAge <= 0 {
+                    rejectedCookieNames.insert(cookie.name.lowercased())
+                    continue
+                }
+                maxAgeExpMs = nowMs + maxAge * 1000
             }
-            if let expires = cookie.expiresDate, expires <= now {
-                rejectedCookieNames.insert(cookie.name.lowercased())
-                continue
+            var dateExpMs: Int64?
+            if let expires = cookie.expiresDate {
+                if expires <= now {
+                    rejectedCookieNames.insert(cookie.name.lowercased())
+                    continue
+                }
+                dateExpMs = Int64((expires.timeIntervalSince1970 * 1000.0).rounded())
             }
             let cleanedValue = cookie.value
                 .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"")))
@@ -851,6 +880,9 @@ final class RainCheckClient: Sendable {
                 extractedCsrf = cleanedValue
             } else if acceptedSessionNames.contains(where: { $0.caseInsensitiveCompare(cookie.name) == .orderedSame }) {
                 extractedSessionId = cleanedValue
+                if let expMs = maxAgeExpMs ?? dateExpMs {
+                    extractedSessionExpiresAt = expMs
+                }
             }
         }
 
@@ -873,26 +905,40 @@ final class RainCheckClient: Sendable {
             }
         }
 
+        let inferredExpiresAt = CredentialExpiryParser.inferExpiresAtMillis(
+            cookieExpiresAt: extractedSessionExpiresAt,
+            bearer: extractedBearer
+        )
+
         let effectiveBearer: String?
         let effectiveSession: String?
         let effectiveCsrf: String?
+        let effectiveExpiresAt: Int64?
 
         if let account {
             effectiveBearer = (extractedBearer != nil && extractedBearer != account.bearer) ? extractedBearer : nil
             effectiveSession = (extractedSessionId != nil && extractedSessionId != account.sessionId) ? extractedSessionId : nil
             effectiveCsrf = (extractedCsrf != nil && extractedCsrf != account.csrfToken) ? extractedCsrf : nil
+            if let newExp = inferredExpiresAt,
+               account.credentialExpiresAt == nil || newExp > (account.credentialExpiresAt ?? 0) {
+                effectiveExpiresAt = newExp
+            } else {
+                effectiveExpiresAt = nil
+            }
         } else {
             effectiveBearer = extractedBearer
             effectiveSession = extractedSessionId
             effectiveCsrf = extractedCsrf
+            effectiveExpiresAt = inferredExpiresAt
         }
 
         let authUpdate: AuthUpdate?
-        if effectiveBearer != nil || effectiveSession != nil || effectiveCsrf != nil {
+        if effectiveBearer != nil || effectiveSession != nil || effectiveCsrf != nil || effectiveExpiresAt != nil {
             authUpdate = AuthUpdate(
                 bearer: effectiveBearer,
                 sessionId: effectiveSession,
-                csrfToken: effectiveCsrf
+                csrfToken: effectiveCsrf,
+                expiresAt: effectiveExpiresAt
             )
         } else {
             authUpdate = nil

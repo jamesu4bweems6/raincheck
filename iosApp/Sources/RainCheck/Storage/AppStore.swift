@@ -15,6 +15,10 @@ final class AppStore: ObservableObject {
     @Published var results: [SignResult]
     @Published private(set) var history: [CheckInHistoryEntry]
     @Published var verifyingAccountIds: Set<String>
+    @Published var autoRenewalEnabled: Bool
+    @Published var autoRenewalIntervalHours: Int
+    @Published private(set) var lastAutoRenewalAt: Int64?
+    @Published private(set) var isRenewingAccounts: Bool
     @Published var toastMessage: String?
 
     @Published private(set) var isScannerSessionActive: Bool = false
@@ -28,9 +32,12 @@ final class AppStore: ObservableObject {
 
     private let vault: any AccountVaulting
     private let historyStore: any CheckInHistoryStoring
+    private let autoRenewalSettingsStore: any AutoRenewalSettingsStoring
     private let client: RainCheckClient
+    private let renewalService: CredentialRenewalService
     private let orchestrator: CheckInOrchestrator
     private var checkInTask: Task<Void, Never>?
+    private var renewalTask: Task<Void, Never>?
     private var activeCheckInRunId: UUID?
     private var activeScannerSessionId: UUID?
     private var activeRunScannerSessionId: UUID?
@@ -47,20 +54,26 @@ final class AppStore: ObservableObject {
         historyStore: (any CheckInHistoryStoring)? = nil,
         profile: ProtocolProfile = ProtocolCatalog.loadBundled(),
         session: URLSession = .shared,
-        phoneLoginClient: PhoneLoginClient? = nil
+        phoneLoginClient: PhoneLoginClient? = nil,
+        autoRenewalSettingsStore: (any AutoRenewalSettingsStoring)? = nil
     ) {
         self.vault = vault
         let resolvedHistoryStore: any CheckInHistoryStoring = historyStore
             ?? (vault is InMemoryAccountVault ? InMemoryCheckInHistoryStore() : FileCheckInHistoryStore())
         self.historyStore = resolvedHistoryStore
+        let resolvedRenewalStore: any AutoRenewalSettingsStoring = autoRenewalSettingsStore
+            ?? (vault is InMemoryAccountVault ? InMemoryAutoRenewalSettingsStore() : UserDefaultsAutoRenewalSettingsStore())
+        self.autoRenewalSettingsStore = resolvedRenewalStore
         self.profile = profile
 
         let networkClient = RainCheckClient(session: session, profile: profile)
         self.client = networkClient
+        self.renewalService = CredentialRenewalService(client: networkClient)
         self.orchestrator = CheckInOrchestrator(client: networkClient, profile: profile)
         self.phoneLoginClient = phoneLoginClient ?? PhoneLoginClient(session: session, profile: profile)
 
         let loadedAccounts = vault.load()
+        let loadedRenewalSettings = resolvedRenewalStore.load()
         self.accounts = loadedAccounts
         self.selectedAccountIds = Set(loadedAccounts.filter(\.enabled).map(\.id))
         self.currentTicket = nil
@@ -73,6 +86,10 @@ final class AppStore: ObservableObject {
         self.results = []
         self.history = Array(resolvedHistoryStore.load().prefix(Self.maxHistoryEntries))
         self.verifyingAccountIds = []
+        self.autoRenewalEnabled = loadedRenewalSettings.enabled
+        self.autoRenewalIntervalHours = loadedRenewalSettings.intervalHours
+        self.lastAutoRenewalAt = loadedRenewalSettings.lastRunAt
+        self.isRenewingAccounts = false
         self.toastMessage = nil
         self.isScannerSessionActive = false
         self.scannerSessionSucceededAccountIds = []
@@ -693,20 +710,22 @@ final class AppStore: ObservableObject {
     // MARK: - Account Management
 
     func addOrUpdateAccount(_ account: Account) throws {
-        try vault.upsert(account)
+        var sanitized = account
+        sanitized.lastRenewalError = nil
+        try vault.upsert(sanitized)
 
-        if let index = accounts.firstIndex(where: { $0.id == account.id }) {
-            accounts[index] = account
-            if !account.enabled {
-                selectedAccountIds.remove(account.id)
+        if let index = accounts.firstIndex(where: { $0.id == sanitized.id }) {
+            accounts[index] = sanitized
+            if !sanitized.enabled {
+                selectedAccountIds.remove(sanitized.id)
             }
         } else {
-            accounts.append(account)
-            if account.enabled {
-                selectedAccountIds.insert(account.id)
+            accounts.append(sanitized)
+            if sanitized.enabled {
+                selectedAccountIds.insert(sanitized.id)
             }
         }
-        showToast("已保存账号：\(account.label)")
+        showToast("已保存账号：\(sanitized.label)")
     }
 
     func deleteAccount(id: String) {
@@ -756,8 +775,157 @@ final class AppStore: ObservableObject {
             }
             let displayName = verified.name ?? accounts.first(where: { $0.id == id })?.label ?? snapshot.label
             showToast("验证通过：\(displayName)")
+        } catch let error as RainCheckClientError {
+            if case .authFailed(let detail) = error {
+                recordRenewalFailure(accountId: id, errorMessage: detail)
+            }
+            showToast("验证失败：\(error.localizedDescription)")
         } catch {
             showToast("验证失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Automatic Credential Renewal
+
+    func setAutoRenewalEnabled(_ enabled: Bool) {
+        var settings = autoRenewalSettingsStore.load()
+        settings.enabled = enabled
+        autoRenewalSettingsStore.save(settings)
+        autoRenewalEnabled = settings.enabled
+        if enabled {
+            showToast("已开启凭据自动续期（每 \(settings.intervalHours) 小时保活）")
+            triggerAutoRenewalIfNeeded()
+        } else {
+            showToast("已暂停凭据自动续期")
+        }
+    }
+
+    func setAutoRenewalIntervalHours(_ hours: Int) {
+        var settings = autoRenewalSettingsStore.load()
+        settings.intervalHours = min(
+            max(AutoRenewalSettings.minIntervalHours, hours),
+            AutoRenewalSettings.maxIntervalHours
+        )
+        autoRenewalSettingsStore.save(settings)
+        autoRenewalIntervalHours = settings.intervalHours
+        showToast("自动续期间隔已设为每 \(settings.intervalHours) 小时")
+    }
+
+    func triggerAutoRenewalIfNeeded() {
+        guard autoRenewalEnabled, !isRenewingAccounts, !isCheckingIn else { return }
+        renewalTask?.cancel()
+        renewalTask = Task { [weak self] in
+            await self?.performAutoRenewalIfNeeded()
+        }
+    }
+
+    /// 供前台激活、后台 BGAppRefreshTask 与单元测试直接 await 的静默自动续期入口。
+    func performAutoRenewalIfNeeded() async {
+        guard autoRenewalEnabled, !isRenewingAccounts, !isCheckingIn else { return }
+        let settings = autoRenewalSettingsStore.load()
+        guard settings.enabled else { return }
+        let policy = settings.toPolicy(includeDisabled: false)
+        let anyDue = accounts.contains { renewalService.needsRenewal($0, policy: policy, force: false) }
+        guard anyDue else { return }
+        await executeRenewalBatch(force: false, silentWhenAllFresh: true)
+    }
+
+    /// 手动触发全部已启用账号立即续期。
+    func renewAllAccounts(force: Bool = true) async {
+        guard !isRenewingAccounts else { return }
+        let targets = accounts.filter { $0.enabled && $0.hasCredential }
+        guard !targets.isEmpty else {
+            showToast("没有已启用且配置凭据的账号")
+            return
+        }
+        await executeRenewalBatch(force: force, silentWhenAllFresh: false)
+    }
+
+    private func executeRenewalBatch(force: Bool, silentWhenAllFresh: Bool) async {
+        guard !isRenewingAccounts else { return }
+        let settings = autoRenewalSettingsStore.load()
+        let policy = settings.toPolicy(includeDisabled: false)
+        let snapshotAccounts = accounts
+        let dueIds = Set(
+            snapshotAccounts
+                .filter { renewalService.needsRenewal($0, policy: policy, force: force) }
+                .map(\.id)
+        )
+        guard !dueIds.isEmpty else {
+            if !silentWhenAllFresh {
+                showToast("全部账号凭据均在有效保活窗口内")
+            }
+            return
+        }
+
+        isRenewingAccounts = true
+        verifyingAccountIds.formUnion(dueIds)
+        defer {
+            isRenewingAccounts = false
+            verifyingAccountIds.subtract(dueIds)
+        }
+
+        let report = await renewalService.renewAll(
+            accounts: snapshotAccounts,
+            policy: policy,
+            force: force
+        ) { [weak self] partial in
+            await MainActor.run {
+                self?.verifyingAccountIds.remove(partial.accountId)
+            }
+        }
+
+        for result in report.results {
+            switch result.state {
+            case .renewed:
+                if let refreshed = result.refreshedAccount {
+                    applyRefreshedFields(
+                        from: refreshed,
+                        verifiedName: result.verifiedName,
+                        clearingStaleBearer: result.clearedStaleBearer
+                    )
+                }
+            case .authExpired:
+                recordRenewalFailure(accountId: result.accountId, errorMessage: result.message)
+            case .skippedFresh, .skippedDisabled, .noCredential, .networkError:
+                break
+            }
+        }
+
+        if report.renewedCount > 0 || report.authExpiredCount > 0 {
+            var updatedSettings = autoRenewalSettingsStore.load()
+            let now = RainCheckTime.nowMillis()
+            updatedSettings.lastRunAt = max(now, updatedSettings.lastRunAt ?? 0)
+            autoRenewalSettingsStore.save(updatedSettings)
+            lastAutoRenewalAt = updatedSettings.lastRunAt
+        }
+
+        if report.authExpiredCount > 0 {
+            if report.renewedCount > 0 {
+                showToast(
+                    "续期完成：\(report.renewedCount) 个有效，\(report.authExpiredCount) 个凭据已失效需重新登录",
+                    durationSeconds: 4.5
+                )
+            } else {
+                showToast("有 \(report.authExpiredCount) 个账号凭据已失效，请重新登录", durationSeconds: 4.5)
+            }
+        } else if report.networkErrorCount > 0 && !silentWhenAllFresh {
+            showToast("续期完成：\(report.renewedCount) 个有效，\(report.networkErrorCount) 个网络异常")
+        } else if report.renewedCount > 0 && (!silentWhenAllFresh || report.rotatedCount > 0) {
+            let suffix = report.rotatedCount > 0 ? "（\(report.rotatedCount) 个已轮换新凭据）" : ""
+            showToast("已续期 \(report.renewedCount) 个账号凭据\(suffix)")
+        } else if !silentWhenAllFresh {
+            showToast("账号凭据已全部验证有效")
+        }
+    }
+
+    private func recordRenewalFailure(accountId: String, errorMessage: String) {
+        guard let index = accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        let sanitized = errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = sanitized.isEmpty ? "登录凭据已失效" : String(sanitized.prefix(180))
+        if accounts[index].lastRenewalError != effective {
+            accounts[index].lastRenewalError = effective
+            try? vault.upsert(accounts[index])
         }
     }
 
@@ -932,10 +1100,20 @@ final class AppStore: ObservableObject {
             guard let index = accounts.firstIndex(where: { $0.id == result.accountId }) else {
                 return
             }
+            var changed = false
             if result.timestampMs > (accounts[index].lastOkAt ?? 0) {
                 accounts[index].lastOkAt = result.timestampMs
+                changed = true
+            }
+            if accounts[index].lastRenewalError != nil {
+                accounts[index].lastRenewalError = nil
+                changed = true
+            }
+            if changed {
                 try? vault.upsert(accounts[index])
             }
+        } else if result.state == .authExpired {
+            recordRenewalFailure(accountId: result.accountId, errorMessage: result.diagnosticReason)
         }
     }
 
@@ -990,6 +1168,18 @@ final class AppStore: ObservableObject {
         }
         if let okAt = refreshed.lastOkAt, okAt > (current.lastOkAt ?? 0) {
             current.lastOkAt = okAt
+            changed = true
+        }
+        if let renewedAt = refreshed.lastRenewedAt, renewedAt > (current.lastRenewedAt ?? 0) {
+            current.lastRenewedAt = renewedAt
+            changed = true
+        }
+        if let expiresAt = refreshed.credentialExpiresAt, expiresAt != current.credentialExpiresAt {
+            current.credentialExpiresAt = expiresAt
+            changed = true
+        }
+        if refreshed.lastRenewalError == nil && current.lastRenewalError != nil {
+            current.lastRenewalError = nil
             changed = true
         }
 

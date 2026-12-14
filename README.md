@@ -28,7 +28,7 @@ Android 端与 iOS 端已完成核心功能、交互状态机与协议引擎全�
 | **界面与导航** | Jetpack Compose M3 液态玻璃风格（签到 / 账号 / 记录 3-Tab） | SwiftUI iOS 26/27 原生 Liquid Glass（`GlassEffectContainer` + 兼容降级） | JVM 命令行 |
 | **签到工作流** | 先选账号后扫码，扫到即自动发起并发签到；支持并发数（1–32）、错峰间隔、单策略重试次数（默认 3，动态码限幅 2）与演练模式 | 与 Android 一致 | `signin --qr` / `--dry-run` / `--concurrency` |
 | **连续扫码与图片识别** | CameraX + ZXing Core（无 GMS 依赖）：连续会话扫码、双指/快捷变焦、点击对焦、手电筒、相册图片识码、悬浮状态 HUD、同轮已成功账号自动跳过 | AVFoundation：连续会话扫码、双指/快捷变焦、点击对焦、手电筒、相册图片识码、悬浮状态 HUD、同轮已成功账号自动跳过 | `--qr "@qr.txt"` |
-| **账号登录与导入** | 手机号短信验证码登录（Web `/pc/login/` + WebView 腾讯防水墙 / hCaptcha 人工验证）；手动导入/编辑（智能粘贴自动提取 `Bearer` / `sessionid` / `csrftoken`）；单账号/批量验活 | 与 Android 一致（WKWebView 人机验证） | `accounts import`（支持 `--token-stdin` / `RAINCHECK_TOKEN`）与扫码登录 |
+| **账号登录与导入** | 手机号短信验证码登录（Web `/pc/login/` + WebView 腾讯防水墙 / hCaptcha 人工验证）；手动导入/编辑（智能粘贴自动提取 `Bearer` / `sessionid` / `csrftoken`）；单账号验活与**凭据自动续期**（前台激活 + 系统 `JobScheduler` 后台保活 + 账号页开关/间隔/一键续期） | 与 Android 一致（WKWebView 人机验证；`scenePhase` 前台激活 + `BGTaskScheduler` 后台续期 + 账号页开关/间隔/一键续期） | `accounts import`（支持 `--token-stdin` / `RAINCHECK_TOKEN`）、扫码登录与 `renew`（支持 `--force` / `--watch` 守护自动续期） |
 | **凭据安全存储** | Android Keystore `AES/GCM/NoPadding` 加密仓库 + 原子替换 + 排除云备份 | iOS Keychain（`AfterFirstUnlockThisDeviceOnly`）+ 文件保护 + 排除 iCloud 备份 | `ReentrantLock` + 原子落盘 + `0600` 权限 |
 | **历史与脱敏导出** | 本地持久化最近 200 条签到记录；支持单次 / 当前批次 / 全部历史 3 种脱敏 JSON 报告导出（零明文凭据） | 与 Android 一致（`SignResult.CodingKeys` 永久排除 `refreshedAccount`） | `--json report.json` 脱敏轨迹导出 |
 
@@ -109,6 +109,10 @@ $cli = "cli\build\install\cli\bin\cli.bat"
 & $cli parse "c=abc&t=1763900000&s=sig&v=2"
 & $cli signin --qr "@qr.txt" --concurrency 8 --dry-run
 & $cli signin --qr "@qr.txt" --concurrency 8 --json report.json
+
+# 自动续期全部到期/超间隔账号（--force 强制续期；--watch 进入守护模式定时保活）
+& $cli renew --interval-hours 6 --json renew_report.json
+& $cli renew --watch --interval-hours 6 --watch-minutes 60
 ```
 
 ---
