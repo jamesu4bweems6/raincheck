@@ -868,12 +868,13 @@ final class AppStore: ObservableObject {
         let report = await renewalService.renewAll(
             accounts: snapshotAccounts,
             policy: policy,
-            force: force
-        ) { [weak self] partial in
-            await MainActor.run {
-                self?.verifyingAccountIds.remove(partial.accountId)
+            force: force,
+            onProgress: { [weak self] partial in
+                await MainActor.run {
+                    _ = self?.verifyingAccountIds.remove(partial.accountId)
+                }
             }
-        }
+        )
 
         for result in report.results {
             switch result.state {
