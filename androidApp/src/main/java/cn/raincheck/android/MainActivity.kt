@@ -7,30 +7,41 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +57,7 @@ import cn.raincheck.android.ui.components.FloatingLiquidTabBar
 import cn.raincheck.android.ui.components.LiquidCanvas
 import cn.raincheck.android.ui.components.LiquidTabItem
 import cn.raincheck.android.ui.components.LiquidToastPill
+import cn.raincheck.android.ui.components.LocalGlassSource
 import cn.raincheck.android.ui.screens.AccountsScreen
 import cn.raincheck.android.ui.screens.QrScannerScreen
 import cn.raincheck.android.ui.screens.ResultsScreen
@@ -55,10 +67,9 @@ import cn.raincheck.android.ui.theme.RainCheckTheme
 import cn.raincheck.android.viewmodel.NavTab
 import cn.raincheck.android.viewmodel.RainCheckUiState
 import cn.raincheck.android.viewmodel.RainCheckViewModel
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 
-/**
- * 单 Activity + 100% Jetpack Compose Liquid Glass 入口（与 iOS `RootTabView.swift` 100% 对齐）。
- */
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,7 +80,6 @@ class MainActivity : ComponentActivity() {
             val vm: RainCheckViewModel = viewModel(factory = RainCheckViewModel.Factory)
             val state by vm.uiState.collectAsStateWithLifecycle()
 
-            // 亮色页面(#FFF5F5F7)使用深色状态栏/导航栏图标；暗色页面(#FF0A0A0C)及全屏暗色扫码页强制使用浅色图标
             val useLightSystemBarIcons = darkTheme || state.showScanner
             DisposableEffect(useLightSystemBarIcons) {
                 val barStyle = if (useLightSystemBarIcons) {
@@ -158,32 +168,33 @@ private fun RainCheckRoot(
         lastDisplayedToast = activeToast
     }
 
-    LiquidCanvas {
-        Box(modifier = Modifier.fillMaxSize()) {
-            Crossfade(
+    val pages = rememberSaveableStateHolder()
+    val pageLayer = rememberLayerBackdrop()
+    Box(Modifier.fillMaxSize()) {
+        val capture = if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.layerBackdrop(pageLayer) else Modifier
+        LiquidCanvas(capture) {
+            AnimatedContent(
                 targetState = state.selectedTab,
-                animationSpec = tween(durationMillis = 200),
-                label = "rootTabCrossfade",
+                modifier = Modifier.align(Alignment.Center).widthIn(max = 680.dp).fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+                transitionSpec = {
+                    val direction = if (targetState.ordinal > initialState.ordinal) 1 else -1
+                    (slideInHorizontally(tween(310)) { direction * it / 6 } + fadeIn(tween(240))) togetherWith
+                        (slideOutHorizontally(tween(220)) { -direction * it / 7 } + fadeOut(tween(155)))
+                },
+                label = "pageTransition",
             ) { tab ->
-                when (tab) {
-                    NavTab.SIGN -> SignScreen(
-                        state = state,
-                        vm = vm,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    NavTab.ACCOUNTS -> AccountsScreen(
-                        state = state,
-                        vm = vm,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    NavTab.RESULTS -> ResultsScreen(
-                        state = state,
-                        vm = vm,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                pages.SaveableStateProvider(tab.key) {
+                    when (tab) {
+                        NavTab.SIGN -> SignScreen(state, vm, Modifier.fillMaxSize())
+                        NavTab.ACCOUNTS -> AccountsScreen(state, vm, Modifier.fillMaxSize())
+                        NavTab.RESULTS -> ResultsScreen(state, vm, Modifier.fillMaxSize())
+                    }
                 }
             }
+        }
 
+        CompositionLocalProvider(LocalGlassSource provides pageLayer) {
             if (!state.showScanner) {
                 FloatingLiquidTabBar(
                     items = tabItems,
@@ -223,15 +234,11 @@ private fun RainCheckRoot(
                     LiquidToastPill(message = lastDisplayedToast)
                 }
             }
+        }
 
-            // CameraX 全屏持续扫码覆盖层（覆盖底部导航与常规页面，与 iOS fullScreenCover 层次一致）
-            if (state.showScanner) {
-                QrScannerScreen(
-                    state = state,
-                    vm = vm,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
+        // CameraX owns a separate preview surface. Keep it outside both capture layers.
+        if (state.showScanner) {
+            QrScannerScreen(state, vm, Modifier.fillMaxSize())
         }
     }
 }

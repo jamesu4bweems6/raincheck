@@ -84,7 +84,7 @@ jobs:
           test -n "$SDKMANAGER"
           echo "Using sdkmanager: $SDKMANAGER (ANDROID_HOME=$SDK_ROOT)"
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-34" "platforms;android-36" "build-tools;35.0.0" "platform-tools"
 
       - name: Prepare Gradle workspace
         working-directory: ${{ steps.locate.outputs.dir }}

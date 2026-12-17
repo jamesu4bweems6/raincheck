@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "cn.raincheck.android"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "cn.raincheck.android"
@@ -37,10 +37,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     packaging {
         resources.excludes += setOf(
             "META-INF/AL2.0",
@@ -51,6 +47,12 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
@@ -65,9 +67,10 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
 
-    // Jetpack Compose Material 3 (compileSdk 34 compatible BOM)
-    val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
+    // Jetpack Compose Material 3
+    val composeBom = platform("androidx.compose:compose-bom:2025.10.01")
     implementation(composeBom)
+    implementation("io.github.kyant0:backdrop:1.0.0")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")

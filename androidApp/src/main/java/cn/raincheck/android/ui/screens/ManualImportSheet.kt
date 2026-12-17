@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -27,14 +26,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.UnfoldMore
-import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -59,7 +56,10 @@ import cn.raincheck.android.ui.components.LiquidCapsulePill
 import cn.raincheck.android.ui.components.LiquidElevatedCard
 import cn.raincheck.android.ui.components.LiquidPrimaryButton
 import cn.raincheck.android.ui.components.LiquidSectionHeader
+import cn.raincheck.android.ui.components.LiquidSheet
 import cn.raincheck.android.ui.components.editionDisplayName
+import cn.raincheck.android.ui.components.GlassControl
+import cn.raincheck.android.ui.components.glassControl
 import cn.raincheck.android.ui.theme.LiquidMetrics
 import cn.raincheck.android.ui.theme.LiquidTheme
 import cn.raincheck.android.ui.theme.monospaced
@@ -148,7 +148,7 @@ fun ManualImportSheet(
 
     val validationError: String? = when {
         resolvedHostAndScheme.first.isEmpty() -> "请填写有效的平台域名。"
-        cleanedBearer == null && cleanedSessionId == null -> "请至少填写 Bearer Token 或 SessionID 后再保存。"
+        cleanedBearer == null && cleanedSessionId == null -> "请填写 Bearer Token 或 sessionid。"
         else -> null
     }
 
@@ -195,17 +195,7 @@ fun ManualImportSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.canvasBackground,
-        contentColor = colors.primaryText,
-        dragHandle = {
-            BottomSheetDefaults.DragHandle(
-                color = colors.tertiaryText.copy(alpha = 0.45f),
-            )
-        },
-    ) {
+    LiquidSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -225,9 +215,9 @@ fun ManualImportSheet(
                     color = colors.primaryText,
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .clip(CircleShape)
+                        .glassControl(GlassControl.Secondary)
                         .clickable(onClick = onDismiss)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
                 )
 
                 Text(
@@ -246,9 +236,9 @@ fun ManualImportSheet(
                     color = if (canSave) colors.accent else colors.tertiaryText,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .clip(CircleShape)
+                        .glassControl(GlassControl.Secondary, enabled = canSave)
                         .clickable(enabled = canSave, onClick = { saveAccount() })
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
                 )
             }
 
@@ -466,7 +456,7 @@ fun ManualImportSheet(
                                     bearerInput = it
                                     errorMessage = null
                                 },
-                                placeholder = "Bearer Token（支持自动清理前缀）",
+                                placeholder = "Bearer Token",
                                 textStyle = MaterialTheme.typography.bodySmall.monospaced(),
                                 singleLine = false,
                                 minLines = 2,
@@ -505,7 +495,7 @@ fun ManualImportSheet(
                                     sessionIdInput = it
                                     errorMessage = null
                                 },
-                                placeholder = "sessionid（支持直接粘贴整段 Cookie）",
+                                placeholder = "sessionid 或 Cookie",
                                 textStyle = MaterialTheme.typography.bodySmall.monospaced(),
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(

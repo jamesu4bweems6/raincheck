@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -33,6 +34,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -43,7 +46,7 @@ import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FindInPage
-import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -61,7 +64,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,6 +92,8 @@ import cn.raincheck.android.ui.components.LiquidSecondaryButton
 import cn.raincheck.android.ui.components.LiquidSectionHeader
 import cn.raincheck.android.ui.components.LiquidSegmentedControl
 import cn.raincheck.android.ui.components.editionDisplayName
+import cn.raincheck.android.ui.components.GlassControl
+import cn.raincheck.android.ui.components.glassControl
 import cn.raincheck.android.ui.theme.LiquidColors
 import cn.raincheck.android.ui.theme.LiquidMetrics
 import cn.raincheck.android.ui.theme.LiquidTheme
@@ -132,19 +136,17 @@ fun ResultsScreen(
     val colors = LiquidTheme.colors
     val context = LocalContext.current
 
-    var viewMode by rememberSaveable { mutableStateOf(RecordsViewMode.CURRENT) }
+    var viewMode by rememberSaveable {
+        mutableStateOf(
+            if (state.results.isEmpty() && state.history.isNotEmpty()) RecordsViewMode.HISTORY
+            else RecordsViewMode.CURRENT,
+        )
+    }
     var filter by rememberSaveable { mutableStateOf(RecordFilter.ALL) }
     var expandedResultIds by remember { mutableStateOf(setOf<String>()) }
     var expandedHistoryIds by remember { mutableStateOf(setOf<String>()) }
     var expandedHistoryTraceKeys by remember { mutableStateOf(setOf<String>()) }
     var deleteDialogTarget by remember { mutableStateOf<RecordsDeleteDialogTarget?>(null) }
-
-    // 与 iOS RecordsView.onAppear 对齐：当前批次为空但存在持久化历史时自动切至历史记录
-    LaunchedEffect(Unit) {
-        if (state.results.isEmpty() && state.history.isNotEmpty()) {
-            viewMode = RecordsViewMode.HISTORY
-        }
-    }
 
     val succeededCount = remember(state.results) {
         state.results.count { it.state.isSuccessLike }
@@ -170,7 +172,7 @@ fun ResultsScreen(
             state.results.isNotEmpty() -> "切换上方筛选条件查看其他结果。"
             state.history.isNotEmpty() ->
                 "当前会话尚未执行新的签到，可切换至「历史记录」查看已保留的 ${state.history.size} 条记录。"
-            else -> "完成签到或演练后，这里会展示各账号的状态与链路详情。"
+            else -> "完成签到或演练后，可在这里查看每个账号的结果。"
         }
     }
 
@@ -216,8 +218,6 @@ fun ResultsScreen(
                                 "导出全部脱敏历史记录"
                             },
                             tint = colors.primaryText,
-                            fillColor = colors.glassCapsuleSurface,
-                            borderColor = colors.hairline,
                             onClick = {
                                 if (viewMode == RecordsViewMode.CURRENT) {
                                     vm.exportCurrentBatch()
@@ -235,8 +235,6 @@ fun ResultsScreen(
                                 "清空全部历史记录"
                             },
                             tint = colors.destructive,
-                            fillColor = colors.destructiveFill,
-                            borderColor = colors.destructiveBorder,
                             onClick = {
                                 deleteDialogTarget = if (viewMode == RecordsViewMode.CURRENT) {
                                     RecordsDeleteDialogTarget.ClearCurrent
@@ -270,25 +268,16 @@ fun ResultsScreen(
 
         when (viewMode) {
             RecordsViewMode.CURRENT -> {
-                // 3 态筛选：全部 | 成功 | 失败
-                item(key = "current_filter_segment") {
-                    LiquidSegmentedControl(
-                        options = RecordFilter.entries,
-                        selected = filter,
-                        labelOf = { option ->
-                            if (state.results.isEmpty()) {
-                                option.label
-                            } else {
-                                when (option) {
-                                    RecordFilter.ALL -> "${option.label} ${state.results.size}"
-                                    RecordFilter.SUCCEEDED -> "${option.label} $succeededCount"
-                                    RecordFilter.FAILED -> "${option.label} $failedCount"
-                                }
-                            }
-                        },
-                        onSelect = { filter = it },
-                        modifier = Modifier.padding(bottom = if (canRetryFailed) 8.dp else 4.dp),
-                    )
+                if (state.results.isNotEmpty()) {
+                    item(key = "current_filter_segment") {
+                        BatchSummary(
+                            total = state.results.size,
+                            succeeded = succeededCount,
+                            failed = failedCount,
+                            selected = filter,
+                            onFilter = { filter = it },
+                        )
+                    }
                 }
 
                 if (canRetryFailed) {
@@ -315,7 +304,7 @@ fun ResultsScreen(
                         ) {
                             LiquidEmptyState(
                                 icon = Icons.Rounded.FindInPage,
-                                title = if (state.results.isEmpty()) "暂无当前批次记录" else "当前筛选无记录",
+                                title = if (state.results.isEmpty()) "还没有签到记录" else "当前筛选无记录",
                                 message = currentEmptyMessage,
                             )
 
@@ -368,7 +357,7 @@ fun ResultsScreen(
                         LiquidEmptyState(
                             icon = Icons.Rounded.History,
                             title = "暂无历史记录",
-                            message = "每次扫码或执行签到后都会自动保留脱敏结果与完整请求日志。",
+                            message = "这里会保存各次签到的脱敏结果和请求日志。",
                             modifier = Modifier.padding(top = 20.dp),
                         )
                     }
@@ -512,16 +501,12 @@ private fun TopToolbarCircleButton(
     icon: ImageVector,
     contentDescription: String,
     tint: Color,
-    fillColor: Color,
-    borderColor: Color,
     onClick: () -> Unit,
 ) {
     Box(
         modifier = Modifier
-            .size(38.dp)
-            .clip(CircleShape)
-            .background(fillColor)
-            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = CircleShape)
+            .size(46.dp)
+            .glassControl(GlassControl.Secondary)
             .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -534,7 +519,45 @@ private fun TopToolbarCircleButton(
     }
 }
 
-// ------------------------------------------------------------------ 当前批次结果卡片
+@Composable
+private fun BatchSummary(
+    total: Int,
+    succeeded: Int,
+    failed: Int,
+    selected: RecordFilter,
+    onFilter: (RecordFilter) -> Unit,
+) {
+    val colors = LiquidTheme.colors
+    LiquidElevatedCard(contentPadding = PaddingValues(6.dp)) {
+        Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            RecordFilter.entries.forEach { filter ->
+                val (count, tint) = when (filter) {
+                    RecordFilter.ALL -> total to colors.accent
+                    RecordFilter.SUCCEEDED -> succeeded to colors.success
+                    RecordFilter.FAILED -> failed to colors.destructive
+                }
+                val active = filter == selected
+                val fill by animateColorAsState(if (active) tint.copy(.12f) else Color.Transparent, label = "filter")
+                val outline by animateColorAsState(if (active) tint.copy(.26f) else Color.Transparent, label = "outline")
+                val shape = RoundedCornerShape(22.dp)
+                Column(
+                    Modifier.weight(1f).clip(shape).background(fill).border(1.dp, outline, shape)
+                        .selectable(active, role = Role.Tab) { onFilter(filter) }
+                        .padding(vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(count.toString(), style = MaterialTheme.typography.headlineSmall.tabular(), color = tint)
+                    Text(
+                        filter.label, style = MaterialTheme.typography.labelMedium,
+                        color = if (active) colors.primaryText else colors.secondaryText,
+                    )
+                }
+            }
+        }
+    }
+}
+
 
 @Composable
 private fun CurrentBatchResultRow(
@@ -1912,7 +1935,7 @@ private fun SignState.statusIcon(): ImageVector = when (this) {
     SignState.DRY_RUN -> Icons.Rounded.Science
     SignState.AUTH_REQUIRED -> Icons.Rounded.PersonOff
     SignState.TICKET_EXPIRED -> Icons.Rounded.Schedule
-    SignState.NO_CONTEXT -> Icons.Rounded.HelpOutline
+    SignState.NO_CONTEXT -> Icons.AutoMirrored.Rounded.HelpOutline
     SignState.ERROR -> Icons.Rounded.WifiOff
     SignState.FAILED -> Icons.Rounded.Cancel
 }

@@ -65,10 +65,12 @@ import cn.raincheck.android.ui.components.LiquidCapsulePill
 import cn.raincheck.android.ui.components.LiquidGlassCard
 import cn.raincheck.android.ui.components.LiquidPrimaryButton
 import cn.raincheck.android.ui.components.LiquidSecondaryButton
+import cn.raincheck.android.ui.components.GlassControl
+import cn.raincheck.android.ui.components.glassControl
 import cn.raincheck.android.ui.theme.LiquidMetrics
 import cn.raincheck.android.ui.theme.LiquidTheme
-import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONObject
 
 private const val DEFAULT_TENCENT_CAPTCHA_APP_ID = "2091064951"
 private const val CAPTCHA_JS_BRIDGE_NAME = "raincheckCaptcha"
@@ -195,9 +197,9 @@ fun CaptchaSheet(
                         color = colors.primaryText,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .clip(CircleShape)
+                            .glassControl(GlassControl.Secondary)
                             .clickable { finishWithCancel() }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                     )
                 }
 

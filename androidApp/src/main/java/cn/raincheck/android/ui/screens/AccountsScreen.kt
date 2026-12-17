@@ -1,5 +1,10 @@
 package cn.raincheck.android.ui.screens
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -59,12 +64,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import cn.raincheck.android.ui.components.LiquidCanvas
 import cn.raincheck.android.ui.components.LiquidCapsulePill
 import cn.raincheck.android.ui.components.LiquidElevatedCard
 import cn.raincheck.android.ui.components.LiquidEmptyState
@@ -72,7 +77,10 @@ import cn.raincheck.android.ui.components.LiquidNoticeBox
 import cn.raincheck.android.ui.components.LiquidPrimaryButton
 import cn.raincheck.android.ui.components.LiquidSecondaryButton
 import cn.raincheck.android.ui.components.LiquidSectionHeader
+import cn.raincheck.android.ui.components.LiquidSegmentedControl
 import cn.raincheck.android.ui.components.editionDisplayName
+import cn.raincheck.android.ui.components.GlassControl
+import cn.raincheck.android.ui.components.glassControl
 import cn.raincheck.android.ui.theme.LiquidMetrics
 import cn.raincheck.android.ui.theme.LiquidTheme
 import cn.raincheck.android.viewmodel.RainCheckUiState
@@ -101,198 +109,197 @@ fun AccountsScreen(
 
     val enabledCount = remember(state.accounts) { state.accounts.count { it.enabled } }
 
-    LiquidCanvas(modifier = modifier) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar: large title "账号" + trailing "+" menu
-            Row(
+    Column(modifier = modifier.fillMaxSize()) {
+        // Top bar: large title "账号" + trailing "+" menu
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(
+                    start = LiquidMetrics.pageHorizontalPadding,
+                    end = LiquidMetrics.pageHorizontalPadding,
+                    top = 14.dp,
+                    bottom = 8.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "账号",
+                style = MaterialTheme.typography.headlineLarge,
+                color = colors.primaryText,
+                maxLines = 1,
+            )
+
+            Box {
+                IconButton(onClick = { showAddMenu = true }, modifier = Modifier.glassControl(GlassControl.Secondary)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "添加账号",
+                        tint = colors.accent,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = showAddMenu,
+                    onDismissRequest = { showAddMenu = false },
+                    shape = RoundedCornerShape(16.dp),
+                    containerColor = colors.elevatedSurface,
+                    border = BorderStroke(LiquidMetrics.hairlineWidth, colors.hairline),
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "手机号登录",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.primaryText,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Smartphone,
+                                contentDescription = null,
+                                tint = colors.primaryText,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        },
+                        onClick = {
+                            showAddMenu = false
+                            activeSheet = AccountSheetRoute.PhoneLogin
+                        },
+                    )
+
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "手动导入",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.primaryText,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = null,
+                                tint = colors.primaryText,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        },
+                        onClick = {
+                            showAddMenu = false
+                            activeSheet = AccountSheetRoute.ManualCreate
+                        },
+                    )
+                }
+            }
+        }
+
+        if (state.accounts.isEmpty()) {
+            AccountsEmptyView(
+                storageError = state.storageError,
+                onDismissStorageError = vm::dismissStorageError,
+                onPhoneLogin = { activeSheet = AccountSheetRoute.PhoneLogin },
+                onManualImport = { activeSheet = AccountSheetRoute.ManualCreate },
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(
-                        start = LiquidMetrics.pageHorizontalPadding,
-                        end = 12.dp,
-                        top = 12.dp,
-                        bottom = 8.dp,
-                    ),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(
+                    start = LiquidMetrics.pageHorizontalPadding,
+                    end = LiquidMetrics.pageHorizontalPadding,
+                    top = 8.dp,
+                    bottom = LiquidMetrics.scrollBottomPadding,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    text = "账号",
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = colors.primaryText,
-                    maxLines = 1,
-                )
-
-                Box {
-                    IconButton(onClick = { showAddMenu = true }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "添加账号",
-                            tint = colors.primaryText,
-                            modifier = Modifier.size(24.dp),
-                        )
-                    }
-
-                    DropdownMenu(
-                        expanded = showAddMenu,
-                        onDismissRequest = { showAddMenu = false },
-                        shape = RoundedCornerShape(16.dp),
-                        containerColor = colors.elevatedSurface,
-                        border = BorderStroke(LiquidMetrics.hairlineWidth, colors.hairline),
-                    ) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "手机号验证码登录",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.primaryText,
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Smartphone,
-                                    contentDescription = null,
-                                    tint = colors.primaryText,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            },
-                            onClick = {
-                                showAddMenu = false
-                                activeSheet = AccountSheetRoute.PhoneLogin
-                            },
-                        )
-
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "手动导入",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.primaryText,
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Key,
-                                    contentDescription = null,
-                                    tint = colors.primaryText,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            },
-                            onClick = {
-                                showAddMenu = false
-                                activeSheet = AccountSheetRoute.ManualCreate
-                            },
+                if (state.storageError != null) {
+                    item(key = "storage-error") {
+                        StorageErrorNotice(
+                            message = state.storageError,
+                            onDismiss = vm::dismissStorageError,
                         )
                     }
                 }
-            }
 
-            if (state.accounts.isEmpty()) {
-                AccountsEmptyView(
-                    storageError = state.storageError,
-                    onDismissStorageError = vm::dismissStorageError,
-                    onPhoneLogin = { activeSheet = AccountSheetRoute.PhoneLogin },
-                    onManualImport = { activeSheet = AccountSheetRoute.ManualCreate },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(
-                        start = LiquidMetrics.pageHorizontalPadding,
-                        end = LiquidMetrics.pageHorizontalPadding,
-                        top = 8.dp,
-                        bottom = LiquidMetrics.scrollBottomPadding,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    if (state.storageError != null) {
-                        item(key = "storage-error") {
-                            StorageErrorNotice(
-                                message = state.storageError,
-                                onDismiss = vm::dismissStorageError,
-                            )
-                        }
-                    }
+                item(key = "auto-renewal-card") {
+                    AutoRenewalControlCard(
+                        enabled = state.autoRenewalEnabled,
+                        intervalHours = state.autoRenewalIntervalHours,
+                        lastRunAt = state.lastAutoRenewalAt,
+                        isRenewing = state.isRenewingAccounts,
+                        expiredCount = state.accounts.count { it.enabled && it.isAuthInvalidated },
+                        hasRenewableAccounts = state.accounts.any { it.enabled && it.hasCredential },
+                        onToggleEnabled = vm::setAutoRenewalEnabled,
+                        onSelectIntervalHours = vm::setAutoRenewalIntervalHours,
+                        onRenewNow = { vm.renewAllAccounts(force = true) },
+                    )
+                }
 
-                    item(key = "auto-renewal-card") {
-                        AutoRenewalControlCard(
-                            enabled = state.autoRenewalEnabled,
-                            intervalHours = state.autoRenewalIntervalHours,
-                            lastRunAt = state.lastAutoRenewalAt,
-                            isRenewing = state.isRenewingAccounts,
-                            expiredCount = state.accounts.count { it.enabled && it.isAuthInvalidated },
-                            hasRenewableAccounts = state.accounts.any { it.enabled && it.hasCredential },
-                            onToggleEnabled = vm::setAutoRenewalEnabled,
-                            onSelectIntervalHours = vm::setAutoRenewalIntervalHours,
-                            onRenewNow = { vm.renewAllAccounts(force = true) },
-                        )
-                    }
+                item(key = "accounts-section-header") {
+                    LiquidSectionHeader(
+                        title = "我的账号",
+                        trailing = "已启用 $enabledCount / ${state.accounts.size}",
+                    )
+                }
 
-                    item(key = "accounts-section-header") {
-                        LiquidSectionHeader(
-                            title = "共 ${state.accounts.size} 个 · 已启用 $enabledCount 个",
-                        )
-                    }
-
-                    item(key = "accounts-group-card") {
-                        LiquidElevatedCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            cornerRadius = LiquidMetrics.cornerRadiusCard,
-                        ) {
-                            state.accounts.forEachIndexed { index, account ->
-                                if (index > 0) {
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(start = 66.dp),
-                                        thickness = LiquidMetrics.hairlineWidth,
-                                        color = colors.hairline,
-                                    )
-                                }
-
-                                AccountListRow(
-                                    account = account,
-                                    isVerifying = account.id in state.verifyingAccountIds,
-                                    onToggleEnabled = { enabled ->
-                                        vm.toggleAccountEnabled(account.id, enabled)
-                                    },
-                                    onVerify = { vm.verifyAccount(account.id) },
-                                    onEdit = { activeSheet = AccountSheetRoute.ManualEdit(account) },
-                                    onRequestDelete = { pendingDelete = account },
+                item(key = "accounts-group-card") {
+                    LiquidElevatedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = LiquidMetrics.cornerRadiusCard,
+                    ) {
+                        state.accounts.forEachIndexed { index, account ->
+                            if (index > 0) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(start = 66.dp),
+                                    thickness = LiquidMetrics.hairlineWidth,
+                                    color = colors.hairline,
                                 )
                             }
+
+                            AccountListRow(
+                                account = account,
+                                isVerifying = account.id in state.verifyingAccountIds,
+                                onToggleEnabled = { enabled ->
+                                    vm.toggleAccountEnabled(account.id, enabled)
+                                },
+                                onVerify = { vm.verifyAccount(account.id) },
+                                onEdit = { activeSheet = AccountSheetRoute.ManualEdit(account) },
+                                onRequestDelete = { pendingDelete = account },
+                            )
                         }
                     }
+                }
 
-                    item(key = "accounts-bottom-actions") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            LiquidPrimaryButton(
-                                text = "验证码登录",
-                                icon = Icons.Rounded.Smartphone,
-                                fullWidth = true,
-                                horizontalPadding = LiquidMetrics.buttonCompactHorizontalPadding,
-                                onClick = { activeSheet = AccountSheetRoute.PhoneLogin },
-                                modifier = Modifier.weight(1f),
-                            )
+                item(key = "accounts-bottom-actions") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        LiquidPrimaryButton(
+                            text = "验证码登录",
+                            icon = Icons.Rounded.Smartphone,
+                            fullWidth = true,
+                            horizontalPadding = LiquidMetrics.buttonCompactHorizontalPadding,
+                            onClick = { activeSheet = AccountSheetRoute.PhoneLogin },
+                            modifier = Modifier.weight(1f),
+                        )
 
-                            LiquidSecondaryButton(
-                                text = "手动导入",
-                                icon = Icons.Rounded.Key,
-                                fullWidth = true,
-                                horizontalPadding = LiquidMetrics.buttonCompactHorizontalPadding,
-                                onClick = { activeSheet = AccountSheetRoute.ManualCreate },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+                        LiquidSecondaryButton(
+                            text = "手动导入",
+                            icon = Icons.Rounded.Key,
+                            fullWidth = true,
+                            horizontalPadding = LiquidMetrics.buttonCompactHorizontalPadding,
+                            onClick = { activeSheet = AccountSheetRoute.ManualCreate },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
             }
@@ -392,8 +399,8 @@ private fun AccountsEmptyView(
 
         LiquidEmptyState(
             icon = Icons.Rounded.PersonAdd,
-            title = "还没有账号",
-            message = "点击右上角 + 或下方按钮，通过手机号验证码登录或手动导入凭据，集中管理多个雨课堂账号。",
+            title = "暂无账号",
+            message = "使用手机号登录，或手动导入已有账号。",
         )
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -405,7 +412,7 @@ private fun AccountsEmptyView(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             LiquidPrimaryButton(
-                text = "手机号验证码登录",
+                text = "手机号登录",
                 icon = Icons.Rounded.Smartphone,
                 fullWidth = true,
                 horizontalPadding = LiquidMetrics.buttonHorizontalPadding,
@@ -527,10 +534,10 @@ private fun AccountListRow(
             checked = account.enabled,
             onCheckedChange = onToggleEnabled,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
+                checkedThumbColor = colors.onAccent,
                 checkedTrackColor = colors.accent,
                 checkedBorderColor = colors.accent,
-                uncheckedThumbColor = if (colors.isDark) Color(0xFFD1D1D6) else Color.White,
+                uncheckedThumbColor = if (colors.isDark) Color(0xFFD1D1D1) else Color.White,
                 uncheckedTrackColor = colors.subtleSurface,
                 uncheckedBorderColor = colors.hairline,
             ),
@@ -649,6 +656,10 @@ private fun AutoRenewalControlCard(
     onRenewNow: () -> Unit,
 ) {
     val colors = LiquidTheme.colors
+    val rotation = if (isRenewing) rememberInfiniteTransition(label = "renew").animateFloat(
+        initialValue = 0f, targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(950, easing = LinearEasing)), label = "rotation",
+    ) else null
     LiquidElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = LiquidMetrics.cornerRadiusCard,
@@ -685,7 +696,7 @@ private fun AutoRenewalControlCard(
                             imageVector = Icons.Rounded.Autorenew,
                             contentDescription = null,
                             tint = if (enabled) colors.accent else colors.secondaryText,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = rotation?.value ?: 0f },
                         )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -698,9 +709,9 @@ private fun AutoRenewalControlCard(
                         Text(
                             text = when {
                                 expiredCount > 0 -> "有 $expiredCount 个账号凭据已失效，请重新登录"
-                                !enabled -> "已暂停前台与后台周期保活"
-                                lastRunAt != null -> "上次续期 ${formatRelativeMillis(lastRunAt)} · 每 ${intervalHours} 小时保活"
-                                else -> "启动与后台每 ${intervalHours} 小时自动滑动保活"
+                                !enabled -> "已暂停自动续期"
+                                lastRunAt != null -> "上次续期 ${formatRelativeMillis(lastRunAt)}"
+                                else -> "每 ${intervalHours} 小时自动续期"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (expiredCount > 0) colors.destructive else colors.secondaryText,
@@ -716,10 +727,10 @@ private fun AutoRenewalControlCard(
                     checked = enabled,
                     onCheckedChange = onToggleEnabled,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
+                        checkedThumbColor = colors.onAccent,
                         checkedTrackColor = colors.accent,
                         checkedBorderColor = colors.accent,
-                        uncheckedThumbColor = if (colors.isDark) Color(0xFFD1D1D6) else Color.White,
+                        uncheckedThumbColor = if (colors.isDark) Color(0xFFD1D1D1) else Color.White,
                         uncheckedTrackColor = colors.subtleSurface,
                         uncheckedBorderColor = colors.hairline,
                     ),
@@ -729,25 +740,25 @@ private fun AutoRenewalControlCard(
                 )
             }
 
+            androidx.compose.animation.AnimatedVisibility(visible = enabled) {
+                LiquidSegmentedControl(
+                    options = RenewalPolicy.PRESET_INTERVAL_HOURS,
+                    selected = intervalHours,
+                    labelOf = { "${it}h" },
+                    onSelect = onSelectIntervalHours,
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RenewalPolicy.PRESET_INTERVAL_HOURS.forEach { preset ->
-                        val selected = intervalHours == preset
-                        LiquidCapsulePill(
-                            text = "${preset}h",
-                            foregroundColor = if (selected) colors.accent else colors.secondaryText,
-                            fillColor = if (selected) colors.accentFill else colors.subtleSurface,
-                            borderColor = if (selected) colors.accentBorder else colors.hairline,
-                            horizontalPadding = 10.dp,
-                            onClick = { onSelectIntervalHours(preset) },
-                        )
-                    }
-                }
-
+                Text(
+                    text = if (enabled) "续期间隔 · $intervalHours 小时" else "手动续期",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.secondaryText,
+                    modifier = Modifier.weight(1f),
+                )
                 LiquidCapsulePill(
                     text = if (isRenewing) "续期中…" else "立即续期",
                     foregroundColor = colors.accent,

@@ -13,7 +13,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -21,10 +20,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -64,26 +61,6 @@ import cn.raincheck.android.ui.theme.LiquidTheme
 import cn.raincheck.android.ui.theme.monospaced
 import cn.raincheck.android.ui.theme.tabular
 
-/**
- * Single-tone neutral Liquid Glass backdrop canvas (zero radial orbs or multi-color gradients).
- */
-@Composable
-fun LiquidCanvas(
-    modifier: Modifier = Modifier,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    val colors = LiquidTheme.colors
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.canvasBackground),
-        content = content,
-    )
-}
-
-/**
- * Neutral frosted Liquid Glass card matching iOS `.liquidGlassCard()`.
- */
 @Composable
 fun LiquidGlassCard(
     modifier: Modifier = Modifier,
@@ -93,20 +70,10 @@ fun LiquidGlassCard(
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val colors = LiquidTheme.colors
     val shape = RoundedCornerShape(cornerRadius)
-    val shadowColor = Color.Black.copy(alpha = if (colors.isDark) 0.28f else 0.05f)
-
     Column(
         modifier = modifier
-            .shadow(
-                elevation = if (colors.isDark) 10.dp else 6.dp,
-                shape = shape,
-                ambientColor = shadowColor,
-                spotColor = shadowColor,
-            )
-            .clip(shape)
-            .background(colors.glassCardSurface)
+            .liquidSurface(shape)
             .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = shape)
             .then(
                 if (onClick != null) {
@@ -121,7 +88,7 @@ fun LiquidGlassCard(
 }
 
 /**
- * Elevated solid monochrome card for grouped lists, result cards, and history entries.
+ * Glass container for grouped lists, results and history entries.
  */
 @Composable
 fun LiquidElevatedCard(
@@ -133,13 +100,11 @@ fun LiquidElevatedCard(
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val colors = LiquidTheme.colors
     val shape = RoundedCornerShape(cornerRadius)
 
     Column(
         modifier = modifier
-            .clip(shape)
-            .background(colors.elevatedSurface)
+            .liquidSurface(shape)
             .border(width = borderWidth, color = borderColor, shape = shape)
             .then(
                 if (onClick != null) {
@@ -154,7 +119,7 @@ fun LiquidElevatedCard(
 }
 
 /**
- * Primary capsule CTA using the single restrained cool-blue accent.
+ * Primary action with a pressed spring and loading state.
  */
 @Composable
 fun LiquidPrimaryButton(
@@ -168,92 +133,14 @@ fun LiquidPrimaryButton(
     minWidth: Dp = LiquidMetrics.buttonMinWidth,
     horizontalPadding: Dp = LiquidMetrics.buttonHorizontalPadding,
 ) {
-    val colors = LiquidTheme.colors
-    val effectiveEnabled = enabled && !loading
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && effectiveEnabled) 0.98f else 1f,
-        animationSpec = tween(durationMillis = 160),
-        label = "primaryBtnScale",
+    LiquidActionButton(
+        text, onClick, modifier, icon, enabled, loading, fullWidth, minWidth, horizontalPadding,
+        kind = GlassControl.Primary,
     )
-    val alpha by animateFloatAsState(
-        targetValue = when {
-            !effectiveEnabled -> 0.45f
-            pressed -> 0.84f
-            else -> 1f
-        },
-        animationSpec = tween(durationMillis = 160),
-        label = "primaryBtnAlpha",
-    )
-    val shadowColor = colors.accent.copy(alpha = if (colors.isDark) 0.28f else 0.16f)
-
-    Box(
-        modifier = modifier
-            .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier.widthIn(min = minWidth))
-            .defaultMinSize(minHeight = LiquidMetrics.buttonMinHeight)
-            .scale(scale)
-            .alpha(alpha)
-            .shadow(
-                elevation = if (effectiveEnabled) 6.dp else 0.dp,
-                shape = CircleShape,
-                ambientColor = shadowColor,
-                spotColor = shadowColor,
-            )
-            .clip(CircleShape)
-            .background(colors.accent)
-            .border(
-                width = LiquidMetrics.hairlineWidth,
-                color = Color.White.copy(alpha = 0.18f),
-                shape = CircleShape,
-            )
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                enabled = effectiveEnabled,
-                role = Role.Button,
-                onClick = onClick,
-            )
-            .padding(
-                horizontal = horizontalPadding,
-                vertical = LiquidMetrics.buttonVerticalPadding,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            if (loading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = colors.onAccent,
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-            } else if (icon != null) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = colors.onAccent,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(7.dp))
-            }
-            Text(
-                text = text,
-                style = MaterialTheme.typography.labelLarge.tabular(),
-                color = colors.onAccent,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
 }
 
 /**
- * Secondary monochrome frosted glass capsule button.
+ * Secondary frosted glass button.
  * Pass `darkChrome = true` on full-screen camera overlays.
  */
 @Composable
@@ -269,52 +156,43 @@ fun LiquidSecondaryButton(
     horizontalPadding: Dp = LiquidMetrics.buttonHorizontalPadding,
     darkChrome: Boolean = false,
 ) {
+    LiquidActionButton(
+        text, onClick, modifier, icon, enabled, loading, fullWidth, minWidth, horizontalPadding,
+        kind = if (darkChrome) GlassControl.Camera else GlassControl.Secondary,
+    )
+}
+
+@Composable
+private fun LiquidActionButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier,
+    icon: ImageVector?,
+    enabled: Boolean,
+    loading: Boolean,
+    fullWidth: Boolean,
+    minWidth: Dp,
+    horizontalPadding: Dp,
+    kind: GlassControl,
+) {
     val colors = LiquidTheme.colors
     val effectiveEnabled = enabled && !loading
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && effectiveEnabled) 0.98f else 1f,
-        animationSpec = tween(durationMillis = 160),
-        label = "secondaryBtnScale",
-    )
     val alpha by animateFloatAsState(
-        targetValue = when {
-            !effectiveEnabled -> 0.45f
-            pressed -> 0.76f
-            else -> 1f
-        },
-        animationSpec = tween(durationMillis = 160),
-        label = "secondaryBtnAlpha",
+        targetValue = if (enabled || loading) 1f else .5f,
+        animationSpec = tween(160), label = "buttonOpacity",
     )
-
-    val fillColor = if (darkChrome) colors.darkChromeGlassCapsule else colors.glassCardSurface
-    val borderColor = if (darkChrome) colors.darkChromeBorder else colors.hairline
-    val contentColor = if (darkChrome) Color.White else colors.primaryText
-    val shadowColor = Color.Black.copy(
-        alpha = when {
-            darkChrome -> 0.32f
-            colors.isDark -> 0.24f
-            else -> 0.05f
-        },
-    )
-
+    val contentColor = when (kind) {
+        GlassControl.Camera -> Color.White
+        GlassControl.Primary -> colors.accent
+        else -> colors.primaryText
+    }
     Box(
         modifier = modifier
             .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier.widthIn(min = minWidth))
             .defaultMinSize(minHeight = LiquidMetrics.buttonMinHeight)
-            .scale(scale)
             .alpha(alpha)
-            .shadow(
-                elevation = if (effectiveEnabled) 4.dp else 0.dp,
-                shape = CircleShape,
-                ambientColor = shadowColor,
-                spotColor = shadowColor,
-            )
-            .clip(CircleShape)
-            .background(fillColor)
-            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = CircleShape)
+            .glassControl(kind, enabled = effectiveEnabled)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -350,7 +228,8 @@ fun LiquidSecondaryButton(
             }
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium).tabular(),
+                style = MaterialTheme.typography.labelLarge.tabular(),
+                fontWeight = if (kind == GlassControl.Primary) FontWeight.Bold else FontWeight.Medium,
                 color = contentColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -384,8 +263,8 @@ fun LiquidCapsulePill(
     val clickableEnabled = onClick != null && enabled
 
     val scale by animateFloatAsState(
-        targetValue = if (pressed && clickableEnabled) 0.97f else 1f,
-        animationSpec = tween(durationMillis = 140),
+        targetValue = if (pressed && clickableEnabled) 0.93f else 1f,
+        animationSpec = spring(.52f, 640f),
         label = "capsuleScale",
     )
     val alpha by animateFloatAsState(
@@ -456,7 +335,7 @@ fun LiquidCapsulePill(
 }
 
 /**
- * Neutral or single-accent status chip matching iOS `LiquidStatusChip`.
+ * Status chip with optional semantic tint.
  */
 @Composable
 fun LiquidStatusChip(
@@ -553,31 +432,22 @@ fun LiquidSelectionPill(
     tone: LiquidSelectionPillTone = LiquidSelectionPillTone.Standard,
 ) {
     val colors = LiquidTheme.colors
-    val fillColor = when (tone) {
-        LiquidSelectionPillTone.Standard -> colors.selectedPillSurface
-        LiquidSelectionPillTone.DarkOverlay -> colors.darkChromeSelectedPill
+    val shadowColor = Color.Black.copy(alpha = .32f)
+    if (tone == LiquidSelectionPillTone.Standard) {
+        Box(modifier.glassControl(GlassControl.Selection))
+        return
     }
-    val borderColor = when (tone) {
-        LiquidSelectionPillTone.Standard -> colors.selectedPillBorder
-        LiquidSelectionPillTone.DarkOverlay -> Color.White.copy(alpha = 0.32f)
-    }
-    val shadowColor = when (tone) {
-        LiquidSelectionPillTone.Standard -> Color.Black.copy(alpha = if (colors.isDark) 0.34f else 0.08f)
-        LiquidSelectionPillTone.DarkOverlay -> Color.Black.copy(alpha = 0.32f)
-    }
-    val elevation = if (tone == LiquidSelectionPillTone.DarkOverlay) 6.dp else 4.dp
-
     Box(
         modifier = modifier
             .shadow(
-                elevation = elevation,
+                elevation = 6.dp,
                 shape = CircleShape,
                 ambientColor = shadowColor,
                 spotColor = shadowColor,
             )
             .clip(CircleShape)
-            .background(fillColor)
-            .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = CircleShape),
+            .background(colors.darkChromeSelectedPill)
+            .border(width = LiquidMetrics.hairlineWidth, color = Color.White.copy(.32f), shape = CircleShape),
     )
 }
 
@@ -599,7 +469,7 @@ fun <T> LiquidSegmentedControl(
     val colors = LiquidTheme.colors
     val haptic = LocalHapticFeedback.current
     val trackFill = when (tone) {
-        LiquidSelectionPillTone.Standard -> colors.subtleSurface
+        LiquidSelectionPillTone.Standard -> colors.glassCardSurface
         LiquidSelectionPillTone.DarkOverlay -> colors.darkChromeTrack
     }
     val trackBorder = when (tone) {
@@ -613,8 +483,11 @@ fun <T> LiquidSegmentedControl(
         modifier = modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = LiquidMetrics.dockControlMinHeight)
-            .clip(CircleShape)
-            .background(trackFill)
+            .liquidSurface(
+                CircleShape,
+                trackFill,
+                if (tone == LiquidSelectionPillTone.Standard) LocalGlassSource.current else null,
+            )
             .border(width = LiquidMetrics.hairlineWidth, color = trackBorder, shape = CircleShape)
             .padding(4.dp),
     ) {
@@ -625,7 +498,7 @@ fun <T> LiquidSegmentedControl(
             val pillOffsetX by animateDpAsState(
                 targetValue = (segmentWidth + itemSpacing) * selectedIndex,
                 animationSpec = spring(
-                    dampingRatio = 0.84f,
+                    dampingRatio = 0.68f,
                     stiffness = Spring.StiffnessMediumLow,
                 ),
                 label = "segmentedPillOffset",
@@ -649,7 +522,7 @@ fun <T> LiquidSegmentedControl(
                 val fgColor by animateColorAsState(
                     targetValue = when (tone) {
                         LiquidSelectionPillTone.Standard ->
-                            if (isSelected) colors.primaryText else colors.secondaryText
+                            if (isSelected) colors.accent else colors.secondaryText
                         LiquidSelectionPillTone.DarkOverlay ->
                             if (isSelected) colors.darkChromeSelectedForeground else Color.White.copy(alpha = 0.92f)
                     },
@@ -698,7 +571,7 @@ fun <T> LiquidSegmentedControl(
 }
 
 /**
- * Minimalist centered empty state with monochrome circular symbol and quiet copy.
+ * Shared empty state for account, result and camera views.
  */
 @Composable
 fun LiquidEmptyState(
@@ -718,21 +591,12 @@ fun LiquidEmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(68.dp)
-                .clip(CircleShape)
-                .background(colors.subtleSurface)
-                .border(width = LiquidMetrics.hairlineWidth, color = colors.hairline, shape = CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = colors.secondaryText,
-                modifier = Modifier.size(28.dp),
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = colors.accent,
+            modifier = Modifier.size(44.dp),
+        )
         Text(
             text = title,
             style = MaterialTheme.typography.headlineSmall,
@@ -750,7 +614,7 @@ fun LiquidEmptyState(
 }
 
 /**
- * Floating neutral Liquid Glass toast pill for brief top-overlay status feedback.
+ * Floating toast for brief status feedback.
  */
 @Composable
 fun LiquidToastPill(
@@ -762,25 +626,10 @@ fun LiquidToastPill(
     val fillColor = if (darkChrome) colors.darkChromeGlassCapsule else colors.glassCapsuleSurface
     val borderColor = if (darkChrome) colors.darkChromeBorder else colors.hairline
     val textColor = if (darkChrome) Color.White else colors.primaryText
-    val shadowColor = Color.Black.copy(
-        alpha = when {
-            darkChrome -> 0.32f
-            colors.isDark -> 0.28f
-            else -> 0.06f
-        },
-    )
-
     Box(
         modifier = modifier
-            .defaultMinSize(minHeight = 40.dp)
-            .shadow(
-                elevation = 8.dp,
-                shape = CircleShape,
-                ambientColor = shadowColor,
-                spotColor = shadowColor,
-            )
-            .clip(CircleShape)
-            .background(fillColor)
+            .defaultMinSize(minHeight = 44.dp)
+            .liquidSurface(CircleShape, fillColor, if (darkChrome) null else LocalGlassSource.current, floating = true)
             .border(width = LiquidMetrics.hairlineWidth, color = borderColor, shape = CircleShape)
             .padding(horizontal = 20.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
@@ -800,7 +649,7 @@ fun LiquidToastPill(
 }
 
 /**
- * Monochrome info/warning notice block matching iOS subtleSurface + hairline rounded-14 containers.
+ * Inline info or warning notice.
  */
 @Composable
 fun LiquidNoticeBox(
@@ -847,119 +696,6 @@ data class LiquidTabItem(
     val label: String,
     val icon: ImageVector,
 )
-
-/**
- * Floating monochrome Liquid Glass bottom tab bar with a sliding selection pill and single accent.
- */
-@Composable
-fun FloatingLiquidTabBar(
-    items: List<LiquidTabItem>,
-    selectedKey: String,
-    onSelect: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    if (items.isEmpty()) return
-
-    val colors = LiquidTheme.colors
-    val haptic = LocalHapticFeedback.current
-    val selectedIndex = items.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0)
-    val shadowColor = Color.Black.copy(alpha = if (colors.isDark) 0.34f else 0.08f)
-    val itemSpacing = 4.dp
-    val tabHeight = 50.dp
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = LiquidMetrics.pageHorizontalPadding, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-                .shadow(
-                    elevation = if (colors.isDark) 14.dp else 10.dp,
-                    shape = CircleShape,
-                    ambientColor = shadowColor,
-                    spotColor = shadowColor,
-                )
-                .clip(CircleShape)
-                .background(colors.glassCapsuleSurface)
-                .border(width = LiquidMetrics.hairlineWidth, color = colors.hairline, shape = CircleShape)
-                .padding(5.dp),
-        ) {
-            val totalGap = itemSpacing * (items.size - 1)
-            val tabWidth = ((maxWidth - totalGap) / items.size).coerceAtLeast(1.dp)
-            val pillOffsetX by animateDpAsState(
-                targetValue = (tabWidth + itemSpacing) * selectedIndex,
-                animationSpec = spring(
-                    dampingRatio = 0.84f,
-                    stiffness = Spring.StiffnessMediumLow,
-                ),
-                label = "tabPillOffset",
-            )
-
-            LiquidSelectionPill(
-                tone = LiquidSelectionPillTone.Standard,
-                modifier = Modifier
-                    .offset(x = pillOffsetX)
-                    .width(tabWidth)
-                    .height(tabHeight),
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(itemSpacing),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                items.forEach { item ->
-                    val isSelected = item.key == selectedKey
-                    val tint by animateColorAsState(
-                        targetValue = if (isSelected) colors.accent else colors.secondaryText,
-                        label = "tabTint",
-                    )
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(tabHeight)
-                            .clip(CircleShape)
-                            .semantics { this.selected = isSelected }
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                role = Role.Tab,
-                            ) {
-                                if (!isSelected) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSelect(item.key)
-                                }
-                            },
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            imageVector = item.icon,
-                            contentDescription = item.label,
-                            tint = tint,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = item.label,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            ),
-                            color = tint,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
 
 /**
  * Monospaced diagnostic metadata chip (`HTTP 200`, `code 0`, `120 ms`, strategy id).

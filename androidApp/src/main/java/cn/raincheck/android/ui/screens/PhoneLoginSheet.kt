@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -28,14 +27,12 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.UnfoldMore
-import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -66,6 +63,10 @@ import cn.raincheck.android.ui.components.LiquidGlassCard
 import cn.raincheck.android.ui.components.LiquidNoticeBox
 import cn.raincheck.android.ui.components.LiquidPrimaryButton
 import cn.raincheck.android.ui.components.LiquidSecondaryButton
+import cn.raincheck.android.ui.components.LiquidSheet
+import cn.raincheck.android.ui.components.GlassControl
+import cn.raincheck.android.ui.components.glassControl
+import cn.raincheck.android.ui.components.liquidSurface
 import cn.raincheck.android.ui.theme.LiquidMetrics
 import cn.raincheck.android.ui.theme.LiquidTheme
 import cn.raincheck.android.ui.theme.monospaced
@@ -221,24 +222,14 @@ fun PhoneLoginSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.canvasBackground,
-        contentColor = colors.primaryText,
-        dragHandle = {
-            BottomSheetDefaults.DragHandle(
-                color = colors.tertiaryText.copy(alpha = 0.45f),
-            )
-        },
-    ) {
+    LiquidSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .imePadding()
                 .navigationBarsPadding(),
         ) {
-            // Inline modal header: "关闭" + "手机号验证码登录"
+            // Inline modal header: "关闭" + "手机号登录"
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -251,13 +242,13 @@ fun PhoneLoginSheet(
                     color = colors.primaryText,
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .clip(CircleShape)
+                        .glassControl(GlassControl.Secondary)
                         .clickable(onClick = onDismiss)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
                 )
 
                 Text(
-                    text = "手机号验证码登录",
+                    text = "手机号登录",
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.primaryText,
                     maxLines = 1,
@@ -284,8 +275,7 @@ fun PhoneLoginSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(pickerShape)
-                        .background(colors.elevatedSurface)
+                        .liquidSurface(pickerShape)
                         .border(width = 1.dp, color = colors.hairline, shape = pickerShape)
                         .clickable { showEditionMenu = true }
                         .padding(horizontal = 16.dp, vertical = 13.dp),
@@ -526,7 +516,7 @@ fun PhoneLoginSheet(
                 )
 
                 Text(
-                    text = "仅支持中国大陆手机号，登录凭据仅保存在本机加密存储。",
+                    text = "仅支持中国大陆手机号。登录凭据在本机加密保存。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.secondaryText,
                     textAlign = TextAlign.Center,

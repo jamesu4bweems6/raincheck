@@ -7,8 +7,8 @@
 | OS | Windows 10/11 / Windows Server（本地验证）或 Linux / macOS（CI） |
 | JDK | JDK 17 或 JDK 21（`tools/verify.ps1` 优先复用现有 `JAVA_HOME` 或 `PATH` 中的 `java`，仅在未配置时才尝试默认本机兜底路径） |
 | Gradle | 8.11.1（通过项目自带 `./gradlew` / `.\gradlew.bat` 运行） |
-| Android SDK | Platform 34 + Build-Tools 34.0.0（本地通过 `local.properties` 配置 `sdk.dir`，CI 自动清理并由 `setup-android` 接管） |
-| Kotlin / Compose | Kotlin 2.0.21 + Kotlin Compose Compiler Plugin + AGP 8.7.3 |
+| Android SDK | Platform 34（core）和 36（androidApp）+ Build-Tools 35.0.0（本地通过 `local.properties` 配置 `sdk.dir`，CI 自动清理并由 `setup-android` 接管） |
+| Kotlin / Compose | Kotlin 2.2.21 + Kotlin Compose Compiler Plugin + AGP 8.10.1 |
 | Python | Python 3.10+（仅使用标准库，零第三方依赖，用于 `mock_server.py`、`demo.py`、`check_artifacts.py`） |
 | Xcode（iOS 专用） | Xcode 26/27（iOS 26/27 Liquid Glass SDK，macOS / GitHub Actions `macos-26` runner） |
 
@@ -68,7 +68,9 @@ $cli = "cli\build\install\cli\bin\cli.bat"
 
 ## 3. Android 未签名 APK 构建与校验
 
-Android 端已全面重写为 **Jetpack Compose Material 3 + CameraX/ZXing Core + Android Keystore AES-GCM 加密存储**，且 `release` 刻意不配置 `signingConfig`：
+Android 界面使用 [Kyant0 AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass) 的 `io.github.kyant0:backdrop:1.0.0`。Android 13 起使用镜片折射，Android 12 使用模糊和高光，Android 7–11 使用带渐变描边的半透明表面。底栏可点击或横向拖动，扫码覆盖层不采样相机画面。
+
+Android 端使用 **Jetpack Compose Material 3 + CameraX/ZXing Core + Android Keystore AES-GCM 加密存储**，且 `release` 刻意不配置 `signingConfig`：
 
 ```powershell
 .\gradlew.bat :androidApp:assembleRelease --console=plain

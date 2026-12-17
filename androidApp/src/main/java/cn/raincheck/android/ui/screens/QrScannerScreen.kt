@@ -31,7 +31,11 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -105,8 +109,10 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -135,6 +141,8 @@ import cn.raincheck.android.ui.components.LiquidSecondaryButton
 import cn.raincheck.android.ui.components.LiquidSegmentedControl
 import cn.raincheck.android.ui.components.LiquidSelectionPillTone
 import cn.raincheck.android.ui.components.LiquidToastPill
+import cn.raincheck.android.ui.components.GlassControl
+import cn.raincheck.android.ui.components.glassControl
 import cn.raincheck.android.ui.theme.LiquidMetrics
 import cn.raincheck.android.ui.theme.LiquidTheme
 import cn.raincheck.android.ui.theme.tabular
@@ -150,8 +158,6 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -161,6 +167,8 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * 全屏持续扫码签到界面（CameraX + 纯 ZXing Core，零 GMS 依赖，与 iOS `CameraScannerSheet.swift` 100% 对齐）。
@@ -583,7 +591,7 @@ private fun LiveCameraScannerContent(
             FocusReticleView(indicator = indicator)
         }
 
-        MinimalistViewfinderOverlay()
+        ScanningViewfinder()
 
         // 顶部控制栏：关闭 / 相册 / 手电筒
         Row(
@@ -706,9 +714,8 @@ private fun DarkGlassCircleButton(
     val colors = LiquidTheme.colors
     Box(
         modifier = Modifier
-            .size(44.dp)
-            .clip(CircleShape)
-            .background(colors.darkChromeGlassCapsule)
+            .size(48.dp)
+            .glassControl(GlassControl.Camera)
             .border(width = LiquidMetrics.hairlineWidth, color = colors.darkChromeBorder, shape = CircleShape)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { this.contentDescription = contentDescription },
@@ -887,7 +894,7 @@ private fun SessionStatusPill(
         else -> "本轮已签 $succeeded/$total · 剩余 $remaining"
     }
     val successColor = if (usesDarkChrome) colors.darkChromeSuccess else colors.success
-    val infoColor = if (usesDarkChrome) colors.darkChromeInfoBlue else colors.accent
+    val infoColor = if (usesDarkChrome) colors.darkChromeInfo else colors.accent
     val bgColor = if (usesDarkChrome) colors.darkChromePill else colors.elevatedSurface
     val borderColor = when {
         allDone -> successColor.copy(alpha = if (usesDarkChrome) 0.52f else 0.36f)
@@ -1059,7 +1066,7 @@ private fun FloatingNotificationCard(
         ScannerOverlayNotification.Kind.FAILURE ->
             if (usesDarkChrome) colors.darkChromeFailure else colors.destructive
         ScannerOverlayNotification.Kind.INFO ->
-            if (usesDarkChrome) colors.darkChromeInfoBlue else colors.accent
+            if (usesDarkChrome) colors.darkChromeInfo else colors.accent
     }
     val borderColor = when (note.kind) {
         ScannerOverlayNotification.Kind.SUCCESS ->
@@ -1133,7 +1140,7 @@ private fun FloatingNotificationCard(
             val visibleLabels = note.succeededLabels.take(maxDirect)
             val overflowCount = max(0, note.succeededLabels.size - visibleLabels.size)
             val tagColor = if (isDryRunInfo) {
-                if (usesDarkChrome) colors.darkChromeInfoBlue else colors.accent
+                if (usesDarkChrome) colors.darkChromeInfo else colors.accent
             } else {
                 if (usesDarkChrome) colors.darkChromeSuccess else colors.success
             }
@@ -1253,13 +1260,19 @@ private fun FloatingNotificationCard(
 }
 
 @Composable
-private fun MinimalistViewfinderOverlay() {
+private fun ScanningViewfinder() {
+    val sweep = rememberInfiniteTransition(label = "viewfinder")
+    val progress by sweep.animateFloat(
+        initialValue = .12f, targetValue = .88f,
+        animationSpec = infiniteRepeatable(tween(1850), RepeatMode.Reverse),
+        label = "scanLine",
+    )
     Canvas(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen },
     ) {
-        val side = min(256.dp.toPx(), max(160.dp.toPx(), size.minDimension - 48.dp.toPx()))
+        val side = min(272.dp.toPx(), (size.minDimension - 48.dp.toPx()).coerceAtLeast(1f))
         val left = (size.width - side) / 2f
         val top = (size.height - side) / 2f
         val cornerRadius = 26.dp.toPx()
@@ -1275,12 +1288,27 @@ private fun MinimalistViewfinderOverlay() {
         )
 
         drawRoundRect(
-            color = Color.White.copy(alpha = 0.84f),
+            color = Color.White.copy(alpha = .52f),
             topLeft = Offset(left, top),
             size = Size(side, side),
             cornerRadius = CornerRadius(cornerRadius, cornerRadius),
-            style = Stroke(width = 1.75.dp.toPx()),
+            style = Stroke(width = 1.dp.toPx()),
         )
+        val diameter = cornerRadius * 2
+        val guideColor = Color.White
+        for (corner in 0..3) {
+            val x = if (corner == 1 || corner == 2) left + side - diameter else left
+            val y = if (corner >= 2) top + side - diameter else top
+            drawArc(
+                guideColor, 180f + corner * 90f, 90f, false, Offset(x, y), Size(diameter, diameter),
+                style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round),
+            )
+        }
+        val y = top + progress * side
+        val line = Brush.horizontalGradient(
+            listOf(Color.Transparent, guideColor, Color.Transparent), left, left + side,
+        )
+        drawLine(line, Offset(left, y), Offset(left + side, y), strokeWidth = 2.dp.toPx())
     }
 }
 
