@@ -186,6 +186,8 @@ WORLD = World()
 class QuietThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    # Windows 上默认的 5 个排队连接不足以接收离线演练同时发起的 8 个请求。
+    request_queue_size = 32
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc, _ = sys_exc_info()

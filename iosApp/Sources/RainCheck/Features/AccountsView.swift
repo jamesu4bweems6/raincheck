@@ -37,6 +37,11 @@ struct AccountsView: View {
             }
             .navigationTitle("账号")
             .toolbar {
+                if !store.accounts.isEmpty {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        verifyAllButton
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Button {
@@ -135,23 +140,11 @@ struct AccountsView: View {
                             }
                         }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            Button {
-                                Task {
-                                    await store.verifyAccount(id: account.id)
-                                }
-                            } label: {
-                                Label("验证凭据", systemImage: "checkmark.shield")
-                            }
-                            .tint(LiquidPalette.accent)
+                            verifyButton(for: account)
+                                .tint(LiquidPalette.accent)
                         }
                         .contextMenu {
-                            Button {
-                                Task {
-                                    await store.verifyAccount(id: account.id)
-                                }
-                            } label: {
-                                Label("验证凭据", systemImage: "checkmark.shield")
-                            }
+                            verifyButton(for: account)
 
                             Button {
                                 activeSheet = .manualEdit(account)
@@ -223,6 +216,34 @@ struct AccountsView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+    }
+
+    private var verifyAllButton: some View {
+        Button {
+            Task { await store.verifyAllAccounts() }
+        } label: {
+            HStack(spacing: 5) {
+                if store.isVerifyingAllAccounts {
+                    ProgressView().controlSize(.mini)
+                    Text("验证中 \(store.verificationTotal - store.verifyingAccountIds.count)/\(store.verificationTotal)")
+                        .monospacedDigit()
+                } else {
+                    Image(systemName: "checkmark.shield")
+                    Text("验证全部凭据")
+                }
+            }
+            .font(.subheadline.weight(.medium))
+        }
+        .disabled(!store.canStartCredentialBatch || store.isCheckingIn || !store.accounts.contains(where: \.hasCredential))
+    }
+
+    private func verifyButton(for account: Account) -> some View {
+        Button {
+            Task { await store.verifyAccount(id: account.id) }
+        } label: {
+            Label("验证凭据", systemImage: "checkmark.shield")
+        }
+        .disabled(store.isVerifyingAllAccounts || store.isRenewingAccounts || store.verifyingAccountIds.contains(account.id))
     }
 
     private var autoRenewalCard: some View {
@@ -313,7 +334,7 @@ struct AccountsView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isRenewingAccounts || !hasRenewable)
+                .disabled(!store.canStartCredentialBatch || !hasRenewable)
             }
         }
         .padding(.vertical, 4)
@@ -358,9 +379,12 @@ struct AccountsView: View {
 
     private func accountRow(_ account: Account) -> some View {
         let isVerifying = store.verifyingAccountIds.contains(account.id)
-        let isInvalidated = account.enabled && account.isAuthInvalidated
-        let isExpiringSoon = account.enabled && account.hasCredential && !isInvalidated && isAccountExpiringSoon(account)
-        let isReady = account.enabled && account.hasCredential && account.effectiveLastAliveAt != nil && !isInvalidated && !isExpiringSoon
+        let verification = store.verificationResults[account.id]
+        let networkError = verification == .networkError
+        let isInvalidated = !networkError && (account.enabled || verification != nil) && account.isAuthInvalidated
+        let hasActiveCredential = account.enabled && account.hasCredential && !networkError && !isInvalidated
+        let isExpiringSoon = hasActiveCredential && isAccountExpiringSoon(account)
+        let isReady = hasActiveCredential && account.effectiveLastAliveAt != nil && !isExpiringSoon
 
         return HStack(spacing: 12) {
             Image(systemName: account.enabled ? "person.crop.circle.fill" : "person.crop.circle")
@@ -398,11 +422,11 @@ struct AccountsView: View {
 
                 HStack(spacing: 6) {
                     accountStatusBadge(
-                        for: account,
+                        caption: statusCaption(for: account, isInvalidated: isInvalidated, isExpiringSoon: isExpiringSoon),
                         isVerifying: isVerifying,
                         isReady: isReady,
                         isInvalidated: isInvalidated,
-                        isExpiringSoon: isExpiringSoon
+                        isWarning: isExpiringSoon || networkError
                     )
 
                     Text(account.authKindLabel)
@@ -430,30 +454,30 @@ struct AccountsView: View {
 
     @ViewBuilder
     private func accountStatusBadge(
-        for account: Account,
+        caption: String,
         isVerifying: Bool,
         isReady: Bool,
         isInvalidated: Bool,
-        isExpiringSoon: Bool
+        isWarning: Bool
     ) -> some View {
         let fgColor: Color = {
             if isVerifying { return LiquidPalette.secondaryText }
             if isInvalidated { return Color.red }
-            if isExpiringSoon { return Color.orange }
+            if isWarning { return Color.orange }
             if isReady { return LiquidPalette.accent }
             return LiquidPalette.secondaryText
         }()
         let bgColor: Color = {
             if isVerifying { return LiquidPalette.subtleSurface(colorScheme) }
             if isInvalidated { return Color.red.opacity(colorScheme == .dark ? 0.18 : 0.10) }
-            if isExpiringSoon { return Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.10) }
+            if isWarning { return Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.10) }
             if isReady { return LiquidPalette.accent.opacity(colorScheme == .dark ? 0.16 : 0.10) }
             return LiquidPalette.subtleSurface(colorScheme)
         }()
         let borderColor: Color = {
             if isVerifying { return LiquidPalette.hairline(colorScheme) }
             if isInvalidated { return Color.red.opacity(colorScheme == .dark ? 0.34 : 0.24) }
-            if isExpiringSoon { return Color.orange.opacity(colorScheme == .dark ? 0.34 : 0.24) }
+            if isWarning { return Color.orange.opacity(colorScheme == .dark ? 0.34 : 0.24) }
             if isReady { return LiquidPalette.accent.opacity(colorScheme == .dark ? 0.28 : 0.20) }
             return LiquidPalette.hairline(colorScheme)
         }()
@@ -462,9 +486,9 @@ struct AccountsView: View {
             if isVerifying {
                 ProgressView()
                     .controlSize(.mini)
-                Text("续期中")
+                Text(store.isRenewingAccounts ? "续期中" : "验证中")
             } else {
-                Text(statusCaption(for: account, isInvalidated: isInvalidated, isExpiringSoon: isExpiringSoon))
+                Text(caption)
             }
         }
         .font(.caption2.weight(.medium))
@@ -480,14 +504,18 @@ struct AccountsView: View {
     }
 
     private func statusCaption(for account: Account, isInvalidated: Bool, isExpiringSoon: Bool) -> String {
-        if !account.enabled {
-            return "已停用"
+        let verification = store.verificationResults[account.id]
+        if verification == .networkError {
+            return "网络异常"
         }
         if !account.hasCredential {
-            return "待验证"
+            return "无凭据"
         }
         if isInvalidated {
             return "需重新登录"
+        }
+        if !account.enabled {
+            return verification == .renewed ? "已停用 · 有效" : "已停用"
         }
         if isExpiringSoon {
             return "即将过期"

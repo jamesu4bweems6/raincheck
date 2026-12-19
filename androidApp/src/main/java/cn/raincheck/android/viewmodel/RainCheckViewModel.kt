@@ -11,8 +11,8 @@ import cn.raincheck.android.data.AutoRenewalSettingsStoring
 import cn.raincheck.android.data.InMemoryAutoRenewalSettingsStore
 import cn.raincheck.android.data.NoOpAutoRenewalScheduler
 import cn.raincheck.android.data.ReportExporter
+import cn.raincheck.android.data.hasSameSessionAs
 import cn.raincheck.core.Account
-import cn.raincheck.core.ApiException
 import cn.raincheck.core.CheckInHistoryEntry
 import cn.raincheck.core.CheckInHistoryStoring
 import cn.raincheck.core.CredentialRenewalService
@@ -23,6 +23,9 @@ import cn.raincheck.core.ProtocolProfile
 import cn.raincheck.core.QrParser
 import cn.raincheck.core.QrTicket
 import cn.raincheck.core.RainCheckApi
+import cn.raincheck.core.RenewalPolicy
+import cn.raincheck.core.RenewalResult
+import cn.raincheck.core.RenewalState
 import cn.raincheck.core.ScannerOverlayNotification
 import cn.raincheck.core.SignInEngine
 import cn.raincheck.core.SignOptions
@@ -70,6 +73,8 @@ data class RainCheckUiState(
     val checkInTotalCount: Int = 0,
     val activeBatchSkippedCount: Int = 0,
     val verifyingAccountIds: Set<String> = emptySet(),
+    val verificationTotal: Int = 0,
+    val verificationResults: Map<String, RenewalState> = emptyMap(),
     val autoRenewalEnabled: Boolean = true,
     val autoRenewalIntervalHours: Int = AutoRenewalSettings.DEFAULT_INTERVAL_HOURS,
     val lastAutoRenewalAt: Long? = null,
@@ -87,6 +92,12 @@ data class RainCheckUiState(
     val usedFallbackProfile: Boolean = false,
     val storageError: String? = null,
 ) {
+    val isVerifyingAllAccounts: Boolean
+        get() = verificationTotal > 0
+
+    val canStartCredentialBatch: Boolean
+        get() = !isRenewingAccounts && !isVerifyingAllAccounts && verifyingAccountIds.isEmpty()
+
     val enabledAccounts: List<Account>
         get() = accounts.filter { it.enabled }
 
@@ -824,6 +835,7 @@ class RainCheckViewModel(
         _uiState.update { state ->
             state.copy(
                 isCheckingIn = true,
+                verificationResults = if (dryRun) state.verificationResults else state.verificationResults - snapshotById.keys,
                 checkInCompletedCount = 0,
                 checkInTotalCount = targets.size,
                 activeBatchSkippedCount = maxOf(0, skippedCount),
@@ -1122,6 +1134,7 @@ class RainCheckViewModel(
             state.copy(
                 accounts = latestAccounts,
                 selectedAccountIds = nextSelected,
+                verificationResults = state.verificationResults - sanitized.id,
                 storageError = accountStore.storageError.value,
             )
         }
@@ -1143,6 +1156,7 @@ class RainCheckViewModel(
             state.copy(
                 accounts = latestAccounts,
                 selectedAccountIds = nextSelected,
+                verificationResults = state.verificationResults - sanitized.id,
                 storageError = accountStore.storageError.value,
             )
         }
@@ -1176,6 +1190,7 @@ class RainCheckViewModel(
                 accounts = latestAccounts,
                 selectedAccountIds = state.selectedAccountIds - id,
                 verifyingAccountIds = state.verifyingAccountIds - id,
+                verificationResults = state.verificationResults - id,
                 scannerSessionSucceededAccountIds = state.scannerSessionSucceededAccountIds - id,
                 scannerSessionTargetAccountIds = state.scannerSessionTargetAccountIds - id,
             )
@@ -1186,53 +1201,105 @@ class RainCheckViewModel(
     fun verifyAccount(id: String) {
         val state = _uiState.value
         val snapshot = state.accounts.firstOrNull { it.id == id } ?: return
-        if (id in state.verifyingAccountIds) return
-        if (!snapshot.hasCredential) {
-            showToast("账号未配置凭据", isError = true)
+        if (state.isVerifyingAllAccounts || state.isRenewingAccounts || id in state.verifyingAccountIds) return
+        launchVerification(listOf(snapshot), verifyAll = false)
+    }
+
+    fun verifyAllAccounts() {
+        val state = _uiState.value
+        if (!state.canStartCredentialBatch || state.isCheckingIn) return
+        launchVerification(state.accounts, verifyAll = true)
+    }
+
+    private fun launchVerification(accounts: List<Account>, verifyAll: Boolean) {
+        val targets = accounts.filter { it.hasCredential }.associateBy { it.id }
+        if (targets.isEmpty()) {
+            showToast(if (verifyAll) "没有可验证的账号凭据" else "账号未配置凭据", isError = true)
             return
         }
 
-        _uiState.update { it.copy(verifyingAccountIds = it.verifyingAccountIds + id) }
+        _uiState.update {
+            it.copy(
+                verifyingAccountIds = it.verifyingAccountIds + targets.keys,
+                verificationTotal = if (verifyAll) targets.size else 0,
+                verificationResults = if (verifyAll) emptyMap() else it.verificationResults - targets.keys,
+            )
+        }
 
         viewModelScope.launch {
             try {
-                val snapshotHadBearer = !snapshot.bearer.isNullOrBlank()
-                val verified = withContext(ioDispatcher) {
-                    api.fetchMe(snapshot)
-                }
-                val refreshed = verified.refreshedAccount
-                if (refreshed != null) {
-                    val refreshedHasBearer = !refreshed.bearer.isNullOrBlank()
-                    val staleBearerToClear = if (snapshotHadBearer && !refreshedHasBearer) {
-                        snapshot.bearer
-                    } else {
-                        null
+                // 手动验证不受续期窗口、账号启停和签到选择限制，也不更新自动续期的运行时间。
+                val report = withContext(ioDispatcher) {
+                    CredentialRenewalService(api).renewAll(
+                        accounts = targets.values.toList(),
+                        policy = RenewalPolicy(maxAttempts = 1, includeDisabled = true),
+                        force = true,
+                    ) { result ->
+                        applyVerificationResult(targets.getValue(result.accountId), result)
                     }
-                    accountStore.updateSessionPreservingEnabled(
-                        updated = refreshed,
-                        verifiedName = verified.name,
-                        clearingStaleBearer = staleBearerToClear,
-                    )
-                    applyAccountPoolSnapshot(accountStore.accountsFlow.value)
                 }
-                val currentLabel = _uiState.value.accounts.firstOrNull { it.id == id }?.label
-                val displayName = verified.name?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: currentLabel
-                    ?: snapshot.label
-                showToast("验证通过：$displayName")
+                applyAccountPoolSnapshot(accountStore.accountsFlow.value)
+                if (verifyAll) {
+                    showVerificationSummary(targets.size, accounts.size - targets.size)
+                } else {
+                    val result = report.results.single()
+                    if (result.accountId !in _uiState.value.verificationResults) return@launch
+                    if (result.state == RenewalState.RENEWED) {
+                        showToast("验证通过：${result.verifiedName ?: result.label}")
+                    } else {
+                        showToast("验证失败：${result.message}", isError = true)
+                    }
+                }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
-                val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-                if (t is ApiException.AuthFailed) {
-                    accountStore.recordRenewalFailure(id, detail)
-                    applyAccountPoolSnapshot(accountStore.accountsFlow.value)
-                }
-                showToast("验证失败：$detail", isError = true)
+            } catch (_: Exception) {
+                showToast("未能完成凭据验证，请稍后重试", isError = true)
             } finally {
-                _uiState.update { it.copy(verifyingAccountIds = it.verifyingAccountIds - id) }
+                _uiState.update {
+                    it.copy(
+                        verifyingAccountIds = it.verifyingAccountIds - targets.keys,
+                        verificationTotal = if (verifyAll) 0 else it.verificationTotal,
+                    )
+                }
             }
         }
+    }
+
+    private fun applyVerificationResult(snapshot: Account, result: RenewalResult) {
+        val id = snapshot.id
+        val current = when (result.state) {
+            RenewalState.RENEWED -> result.refreshedAccount?.let {
+                accountStore.updateSessionPreservingEnabled(it, result.verifiedName, result.clearedStaleBearer, expected = snapshot)
+            }
+            RenewalState.AUTH_EXPIRED -> accountStore.recordRenewalFailure(id, result.message, expected = snapshot)
+            else -> accountStore.accountsFlow.value.firstOrNull { it.hasSameSessionAs(snapshot) }
+        }
+        _uiState.update { state ->
+            // 只保留界面所需的状态，不把报告中的明文凭据存入结果。
+            val results = if (current != null && id in state.verifyingAccountIds) {
+                state.verificationResults + (id to result.state)
+            } else state.verificationResults
+            state.copy(
+                verifyingAccountIds = if (state.isVerifyingAllAccounts) state.verifyingAccountIds - id else state.verifyingAccountIds,
+                verificationResults = results,
+            )
+        }
+    }
+
+    private fun showVerificationSummary(total: Int, missing: Int) {
+        val results = _uiState.value.verificationResults.values
+        val valid = results.count { it == RenewalState.RENEWED }
+        val expired = results.count { it == RenewalState.AUTH_EXPIRED }
+        val errors = results.count { it == RenewalState.NETWORK_ERROR }
+        val skipped = total - results.size
+        val summary = buildList {
+            add("有效 $valid")
+            if (expired > 0) add("失效 $expired")
+            if (errors > 0) add("网络异常 $errors")
+            if (missing > 0) add("无凭据 $missing")
+            if (skipped > 0) add("已跳过 $skipped")
+        }.joinToString(" · ")
+        showToast("验证完成，$summary", isError = valid < total || missing > 0)
     }
 
     // ------------------------------------------------------------------ 凭据自动续期
@@ -1273,7 +1340,7 @@ class RainCheckViewModel(
      */
     fun triggerAutoRenewalIfNeeded() {
         val state = _uiState.value
-        if (!state.autoRenewalEnabled || state.isRenewingAccounts || state.isCheckingIn) return
+        if (!state.autoRenewalEnabled || !state.canStartCredentialBatch || state.isCheckingIn) return
         val settings = autoRenewalSettingsStore.load()
         if (!settings.enabled) return
         val policy = settings.toPolicy(includeDisabled = false)
@@ -1287,7 +1354,7 @@ class RainCheckViewModel(
     /** 手动触发全部已启用账号立即续期。 */
     fun renewAllAccounts(force: Boolean = true) {
         val state = _uiState.value
-        if (state.isRenewingAccounts) return
+        if (!state.canStartCredentialBatch) return
         val targets = state.accounts.filter { it.enabled && it.hasCredential }
         if (targets.isEmpty()) {
             showToast("没有已启用且配置凭据的账号", isError = true)
@@ -1297,7 +1364,7 @@ class RainCheckViewModel(
     }
 
     private fun launchRenewalBatch(force: Boolean, silentWhenAllFresh: Boolean) {
-        if (_uiState.value.isRenewingAccounts) return
+        if (!_uiState.value.canStartCredentialBatch) return
         val settings = autoRenewalSettingsStore.load()
         val policy = settings.toPolicy(includeDisabled = false)
         val accountsSnapshot = _uiState.value.accounts
@@ -1318,6 +1385,7 @@ class RainCheckViewModel(
             it.copy(
                 isRenewingAccounts = true,
                 verifyingAccountIds = it.verifyingAccountIds + dueIds,
+                verificationResults = it.verificationResults - dueIds,
             )
         }
 

@@ -47,21 +47,27 @@ interface AccountStoring : AccountRepository {
      * 3) 当 [clearingStaleBearer] 非空、等于现有 `bearer` 且存在有效 `sessionId` 时，真正清空过期 `bearer = null`；
      * 4) 仅当 [verifiedName] 非空且 `Account.isPlaceholderLabel(existing.label)` 为 `true` 时，安全升级标签；
      * 5) [Account.lastOkAt] 严格单调递增，永不回退。
+     * 6) 指定 [expected] 时，若请求期间已更换站点或凭据，丢弃旧响应。
      */
     fun updateSessionPreservingEnabled(
         updated: Account,
         verifiedName: String? = null,
         clearingStaleBearer: String? = null,
+        expected: Account? = null,
     ): Account?
 
     /** 单调递增记录账号最近一次签到/校验成功时间戳，并清除过期错误标记。 */
     fun recordLastOkAt(id: String, timestampMs: Long): Account?
 
     /** 记录账号凭据失效原因（仅当账号存在时更新，绝不复活已删除账号）。 */
-    fun recordRenewalFailure(id: String, errorMessage: String): Account?
+    fun recordRenewalFailure(id: String, errorMessage: String, expected: Account? = null): Account?
 
     fun dismissStorageError()
 }
+
+internal fun Account.hasSameSessionAs(snapshot: Account): Boolean =
+    id == snapshot.id && host == snapshot.host && scheme == snapshot.scheme &&
+        bearer == snapshot.bearer && sessionId == snapshot.sessionId && csrfToken == snapshot.csrfToken
 
 /**
  * 生产与内存仓库共用的安全回填合并纯函数（与 iOS `AppStore.applyRefreshedFields` 100% 对齐）。
@@ -201,11 +207,13 @@ class InMemoryAccountStore(
         updated: Account,
         verifiedName: String?,
         clearingStaleBearer: String?,
+        expected: Account?,
     ): Account? = synchronized(lock) {
         val list = _accounts.value.toMutableList()
         val index = list.indexOfFirst { it.id == updated.id }
         if (index < 0) return null
         val existing = list[index]
+        if (expected != null && !existing.hasSameSessionAs(expected)) return null
         val merged = mergeAccountSessionFields(
             existing = existing,
             updated = updated,
@@ -234,11 +242,12 @@ class InMemoryAccountStore(
         updated
     }
 
-    override fun recordRenewalFailure(id: String, errorMessage: String): Account? = synchronized(lock) {
+    override fun recordRenewalFailure(id: String, errorMessage: String, expected: Account?): Account? = synchronized(lock) {
         val list = _accounts.value.toMutableList()
         val index = list.indexOfFirst { it.id == id }
         if (index < 0) return null
         val existing = list[index]
+        if (expected != null && !existing.hasSameSessionAs(expected)) return null
         val sanitized = errorMessage.trim().take(180).ifEmpty { "登录凭据已失效" }
         if (existing.lastRenewalError == sanitized) return existing
         val updated = existing.copy(lastRenewalError = sanitized)
@@ -343,11 +352,13 @@ class EncryptedAccountStore(context: Context) : AccountStoring {
         updated: Account,
         verifiedName: String?,
         clearingStaleBearer: String?,
+        expected: Account?,
     ): Account? = synchronized(lock) {
         val list = readLocked().toMutableList()
         val index = list.indexOfFirst { it.id == updated.id }
         if (index < 0) return null
         val existing = list[index]
+        if (expected != null && !existing.hasSameSessionAs(expected)) return null
         val merged = mergeAccountSessionFields(
             existing = existing,
             updated = updated,
@@ -378,11 +389,12 @@ class EncryptedAccountStore(context: Context) : AccountStoring {
         updated
     }
 
-    override fun recordRenewalFailure(id: String, errorMessage: String): Account? = synchronized(lock) {
+    override fun recordRenewalFailure(id: String, errorMessage: String, expected: Account?): Account? = synchronized(lock) {
         val list = readLocked().toMutableList()
         val index = list.indexOfFirst { it.id == id }
         if (index < 0) return null
         val existing = list[index]
+        if (expected != null && !existing.hasSameSessionAs(expected)) return null
         val sanitized = errorMessage.trim().take(180).ifEmpty { "登录凭据已失效" }
         if (existing.lastRenewalError == sanitized) return existing
         val updated = existing.copy(lastRenewalError = sanitized)

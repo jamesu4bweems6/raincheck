@@ -88,6 +88,7 @@ import cn.raincheck.android.viewmodel.RainCheckViewModel
 import cn.raincheck.core.Account
 import cn.raincheck.core.CredentialExpiryParser
 import cn.raincheck.core.RenewalPolicy
+import cn.raincheck.core.RenewalState
 import cn.raincheck.core.nowMillis
 
 private sealed interface AccountSheetRoute {
@@ -110,7 +111,7 @@ fun AccountsScreen(
     val enabledCount = remember(state.accounts) { state.accounts.count { it.enabled } }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Top bar: large title "账号" + trailing "+" menu
+        // 账号页操作
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -122,7 +123,6 @@ fun AccountsScreen(
                     bottom = 8.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
                 text = "账号",
@@ -130,6 +130,22 @@ fun AccountsScreen(
                 color = colors.primaryText,
                 maxLines = 1,
             )
+
+            Spacer(Modifier.weight(1f))
+            if (state.accounts.isNotEmpty()) {
+                LiquidCapsulePill(
+                    text = if (state.isVerifyingAllAccounts) {
+                        "验证中 ${state.verificationTotal - state.verifyingAccountIds.size}/${state.verificationTotal}"
+                    } else "验证全部凭据",
+                    icon = Icons.Rounded.VerifiedUser,
+                    foregroundColor = colors.accent,
+                    fillColor = colors.accentFill,
+                    borderColor = colors.accentBorder,
+                    enabled = state.canStartCredentialBatch && !state.isCheckingIn && state.accounts.any { it.hasCredential },
+                    onClick = vm::verifyAllAccounts,
+                )
+                Spacer(Modifier.width(10.dp))
+            }
 
             Box {
                 IconButton(onClick = { showAddMenu = true }, modifier = Modifier.glassControl(GlassControl.Secondary)) {
@@ -234,7 +250,7 @@ fun AccountsScreen(
                         lastRunAt = state.lastAutoRenewalAt,
                         isRenewing = state.isRenewingAccounts,
                         expiredCount = state.accounts.count { it.enabled && it.isAuthInvalidated },
-                        hasRenewableAccounts = state.accounts.any { it.enabled && it.hasCredential },
+                        canRenew = state.canStartCredentialBatch && state.accounts.any { it.enabled && it.hasCredential },
                         onToggleEnabled = vm::setAutoRenewalEnabled,
                         onSelectIntervalHours = vm::setAutoRenewalIntervalHours,
                         onRenewNow = { vm.renewAllAccounts(force = true) },
@@ -264,7 +280,13 @@ fun AccountsScreen(
 
                             AccountListRow(
                                 account = account,
-                                isVerifying = account.id in state.verifyingAccountIds,
+                                progressLabel = when {
+                                    account.id !in state.verifyingAccountIds -> null
+                                    state.isRenewingAccounts -> "续期中"
+                                    else -> "验证中"
+                                },
+                                verification = state.verificationResults[account.id],
+                                canVerify = !state.isRenewingAccounts && !state.isVerifyingAllAccounts,
                                 onToggleEnabled = { enabled ->
                                     vm.toggleAccountEnabled(account.id, enabled)
                                 },
@@ -434,7 +456,9 @@ private fun AccountsEmptyView(
 @Composable
 private fun AccountListRow(
     account: Account,
-    isVerifying: Boolean,
+    progressLabel: String?,
+    verification: RenewalState?,
+    canVerify: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onVerify: () -> Unit,
     onEdit: () -> Unit,
@@ -443,9 +467,11 @@ private fun AccountListRow(
     val colors = LiquidTheme.colors
     var showMenu by remember(account.id) { mutableStateOf(false) }
 
-    val isInvalidated = account.enabled && account.isAuthInvalidated
-    val isExpiringSoon = account.enabled && account.hasCredential && !isInvalidated && isAccountExpiringSoon(account)
-    val isReady = account.enabled && account.hasCredential && account.effectiveLastAliveAt != null && !isInvalidated && !isExpiringSoon
+    val networkError = verification == RenewalState.NETWORK_ERROR
+    val isInvalidated = !networkError && (account.enabled || verification != null) && account.isAuthInvalidated
+    val hasActiveCredential = account.enabled && account.hasCredential && !networkError && !isInvalidated
+    val isExpiringSoon = hasActiveCredential && isAccountExpiringSoon(account)
+    val isReady = hasActiveCredential && account.effectiveLastAliveAt != null && !isExpiringSoon
 
     Row(
         modifier = Modifier
@@ -511,11 +537,20 @@ private fun AccountListRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 AccountStatusBadge(
-                    account = account,
-                    isVerifying = isVerifying,
+                    caption = when {
+                        networkError -> "网络异常"
+                        !account.hasCredential -> "无凭据"
+                        isInvalidated -> "需重新登录"
+                        !account.enabled && verification == RenewalState.RENEWED -> "已停用 · 有效"
+                        !account.enabled -> "已停用"
+                        isExpiringSoon -> "即将过期"
+                        isReady -> "已就绪"
+                        else -> "待验证"
+                    },
+                    progressLabel = progressLabel,
                     isReady = isReady,
                     isInvalidated = isInvalidated,
-                    isExpiringSoon = isExpiringSoon,
+                    isWarning = isExpiringSoon || networkError,
                 )
 
                 Text(
@@ -582,7 +617,7 @@ private fun AccountListRow(
                             modifier = Modifier.size(19.dp),
                         )
                     },
-                    enabled = !isVerifying,
+                    enabled = canVerify && progressLabel == null,
                     onClick = {
                         showMenu = false
                         onVerify()
@@ -650,7 +685,7 @@ private fun AutoRenewalControlCard(
     lastRunAt: Long?,
     isRenewing: Boolean,
     expiredCount: Int,
-    hasRenewableAccounts: Boolean,
+    canRenew: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onSelectIntervalHours: (Int) -> Unit,
     onRenewNow: () -> Unit,
@@ -764,7 +799,7 @@ private fun AutoRenewalControlCard(
                     foregroundColor = colors.accent,
                     fillColor = colors.accentFill,
                     borderColor = colors.accentBorder,
-                    enabled = !isRenewing && hasRenewableAccounts,
+                    enabled = canRenew,
                     onClick = onRenewNow,
                 )
             }
@@ -794,31 +829,32 @@ private fun formatRelativeMillis(timestampMs: Long): String {
 
 @Composable
 private fun AccountStatusBadge(
-    account: Account,
-    isVerifying: Boolean,
+    caption: String,
+    progressLabel: String?,
     isReady: Boolean,
     isInvalidated: Boolean,
-    isExpiringSoon: Boolean,
+    isWarning: Boolean,
 ) {
     val colors = LiquidTheme.colors
+    val isVerifying = progressLabel != null
     val fgColor = when {
         isVerifying -> colors.secondaryText
         isInvalidated -> colors.destructive
-        isExpiringSoon -> colors.warning
+        isWarning -> colors.warning
         isReady -> colors.accent
         else -> colors.secondaryText
     }
     val bgColor = when {
         isVerifying -> colors.subtleSurface
         isInvalidated -> colors.destructiveFill
-        isExpiringSoon -> colors.warningFill
+        isWarning -> colors.warningFill
         isReady -> colors.accentFill
         else -> colors.subtleSurface
     }
     val borderColor = when {
         isVerifying -> colors.hairline
         isInvalidated -> colors.destructiveBorder
-        isExpiringSoon -> colors.warningBorder
+        isWarning -> colors.warningBorder
         isReady -> colors.accentBorder
         else -> colors.hairline
     }
@@ -838,34 +874,14 @@ private fun AccountStatusBadge(
                 strokeWidth = 1.5.dp,
                 color = colors.secondaryText,
             )
-            Text(
-                text = "续期中",
-                style = MaterialTheme.typography.labelSmall,
-                color = fgColor,
-                maxLines = 1,
-            )
-        } else {
-            Text(
-                text = statusCaption(account, isInvalidated = isInvalidated, isExpiringSoon = isExpiringSoon),
-                style = MaterialTheme.typography.labelSmall,
-                color = fgColor,
-                maxLines = 1,
-            )
         }
+        Text(
+            text = progressLabel ?: caption,
+            style = MaterialTheme.typography.labelSmall,
+            color = fgColor,
+            maxLines = 1,
+        )
     }
-}
-
-private fun statusCaption(
-    account: Account,
-    isInvalidated: Boolean,
-    isExpiringSoon: Boolean,
-): String = when {
-    !account.enabled -> "已停用"
-    !account.hasCredential -> "待验证"
-    isInvalidated -> "需重新登录"
-    isExpiringSoon -> "即将过期"
-    account.effectiveLastAliveAt != null -> "已就绪"
-    else -> "待验证"
 }
 
 @Composable

@@ -19,6 +19,7 @@ import cn.raincheck.core.HistoryExportReport
 import cn.raincheck.core.InMemoryCheckInHistoryStore
 import cn.raincheck.core.ProtocolProfile
 import cn.raincheck.core.RainCheckApi
+import cn.raincheck.core.RenewalState
 import cn.raincheck.core.ScannerOverlayNotification
 import cn.raincheck.core.SignResult
 import cn.raincheck.core.SignState
@@ -1044,6 +1045,151 @@ class RainCheckStateParityTest {
 
         vm.dismissScannerOverlayNotification(expectedId = secondNote.id)
         assertNull(vm.uiState.value.scannerOverlayNotification)
+    }
+
+    @Test
+    fun verifyAllIncludesDisabledAndUnselectedAccountsAndSeparatesFailures(): Unit = runBlocking {
+        val requests = CopyOnWriteArrayList<String>()
+        val release = CompletableDeferred<Unit>()
+        val engine = makeMockEngine { request ->
+            val auth = request.headers[HttpHeaders.Authorization].orEmpty()
+            requests.add(auth)
+            when (auth) {
+                "Bearer fresh" -> {
+                    release.await()
+                    MockReply(200, """{"code":0,"data":{"id":"user-1","name":"服务端姓名"}}""",
+                        headers = listOf("set-auth" to "Bearer rotated"))
+                }
+                "Bearer disabled" -> MockReply(401, """{"code":40100,"msg":"登录态已失效"}""")
+                else -> MockReply(503, """{"code":503,"msg":"服务暂不可用"}""")
+            }
+        }
+        val store = InMemoryAccountStore(listOf(
+            makeAccount("fresh", label = "主账号", bearer = "fresh", lastOkAt = System.currentTimeMillis()),
+            makeAccount("disabled", bearer = "disabled", enabled = false),
+            makeAccount("offline", bearer = "offline", lastOkAt = 123L),
+            makeAccount("empty", bearer = null),
+        ))
+        val vm = makeViewModel(engine, store)
+        vm.setAutoRenewalEnabled(false)
+        vm.toggleAccountSelection("fresh")
+        val selected = vm.uiState.value.selectedAccountIds
+        vm.verifyAllAccounts()
+        try {
+            waitUntil { vm.uiState.value.verificationResults.size == 2 }
+            val running = vm.uiState.value
+            assertTrue(running.isVerifyingAllAccounts)
+            assertFalse(running.isRenewingAccounts)
+            assertEquals(3, running.verificationTotal)
+            assertEquals(setOf("fresh"), running.verifyingAccountIds)
+            vm.verifyAllAccounts()
+            vm.verifyAccount("disabled")
+            vm.renewAllAccounts()
+            assertFalse(vm.uiState.value.isRenewingAccounts)
+        } finally {
+            release.complete(Unit)
+        }
+        waitUntil { !vm.uiState.value.isVerifyingAllAccounts }
+        val state = vm.uiState.value
+        assertEquals(listOf("Bearer disabled", "Bearer fresh", "Bearer offline"), requests.sorted())
+        assertTrue(state.verifyingAccountIds.isEmpty())
+        assertTrue(state.canStartCredentialBatch)
+        assertEquals(selected, state.selectedAccountIds)
+        assertNull(state.lastAutoRenewalAt)
+        assertFalse(state.autoRenewalEnabled)
+        assertEquals("验证完成，有效 1 · 失效 1 · 网络异常 1 · 无凭据 1", state.toastMessage)
+        assertEquals(RenewalState.NETWORK_ERROR, state.verificationResults["offline"])
+        val saved = store.load().associateBy { it.id }
+        assertEquals("主账号", saved.getValue("fresh").label)
+        assertEquals("rotated", saved.getValue("fresh").bearer)
+        assertEquals("user-1", saved.getValue("fresh").userId)
+        assertFalse(saved.getValue("disabled").enabled)
+        assertTrue(saved.getValue("disabled").isAuthInvalidated)
+        assertFalse(saved.getValue("offline").isAuthInvalidated)
+        assertEquals(123L, saved.getValue("offline").lastOkAt)
+        assertEquals("offline", saved.getValue("offline").bearer)
+        assertTrue(state.history.isEmpty())
+    }
+
+    @Test
+    fun verifyAllDiscardsResponsesForRemovedOrReplacedSessions(): Unit = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val started = AtomicInteger()
+        val engine = makeMockEngine { request ->
+            started.incrementAndGet()
+            release.await()
+            if (request.headers[HttpHeaders.Authorization] == "Bearer old-invalid") {
+                MockReply(401, """{"code":40100,"msg":"登录态已失效"}""")
+            } else {
+                MockReply(200, """{"code":0,"data":{"id":"old-user"}}""",
+                    headers = listOf("set-auth" to "Bearer old-response"))
+            }
+        }
+        val store = InMemoryAccountStore(listOf(
+            makeAccount("replaced", bearer = "old"),
+            makeAccount("removed"),
+            makeAccount("changed", bearer = "old-invalid"),
+        ))
+        val vm = makeViewModel(engine, store)
+        vm.verifyAllAccounts()
+        try {
+            waitUntil { started.get() == 3 }
+            vm.deleteAccount("removed")
+            vm.addOrUpdateAccount(makeAccount("replaced", bearer = "new"))
+            vm.addOrUpdateAccount(makeAccount("changed", bearer = "new-valid"))
+        } finally {
+            release.complete(Unit)
+        }
+        waitUntil { !vm.uiState.value.isVerifyingAllAccounts }
+        assertEquals(listOf("new", "new-valid"), store.load().map { it.bearer })
+        assertTrue(store.load().all { it.userId == null && !it.isAuthInvalidated })
+        assertTrue(vm.uiState.value.verificationResults.isEmpty())
+        assertTrue(vm.uiState.value.verifyingAccountIds.isEmpty())
+        assertTrue(vm.uiState.value.toastMessage.orEmpty().contains("已跳过 3"))
+    }
+
+    @Test
+    fun verifyAllCanRecoverADisabledAccountWithoutEnablingIt(): Unit = runBlocking {
+        val requests = AtomicInteger()
+        val engine = makeMockEngine {
+            if (requests.incrementAndGet() == 1) {
+                MockReply(503, """{"code":503,"msg":"服务暂不可用"}""")
+            } else {
+                MockReply(200, """{"code":0,"data":{"id":"user-2"}}""")
+            }
+        }
+        val disabled = makeAccount("disabled", enabled = false, bearer = null, sessionId = "saved-session")
+            .copy(lastRenewalError = "上次登录失效")
+        val store = InMemoryAccountStore(listOf(disabled))
+        val vm = makeViewModel(engine, store)
+        vm.verifyAllAccounts()
+        waitUntil { !vm.uiState.value.isVerifyingAllAccounts }
+        assertEquals(disabled, store.load().single())
+        assertEquals(RenewalState.NETWORK_ERROR, vm.uiState.value.verificationResults["disabled"])
+
+        vm.verifyAllAccounts()
+        waitUntil { !vm.uiState.value.isVerifyingAllAccounts }
+        assertEquals(2, requests.get())
+        assertEquals("验证完成，有效 1", vm.uiState.value.toastMessage)
+        assertEquals(RenewalState.RENEWED, vm.uiState.value.verificationResults["disabled"])
+        assertTrue(vm.uiState.value.selectedAccountIds.isEmpty())
+        val saved = store.load().single()
+        assertFalse(saved.enabled)
+        assertFalse(saved.isAuthInvalidated)
+        assertNotNull(saved.lastOkAt)
+    }
+
+    @Test
+    fun verifyAllWithoutCredentialsMakesNoRequests() {
+        val engine = makeMockEngine { error("不应发起网络请求") }
+        val vm = makeViewModel(engine)
+        vm.verifyAllAccounts()
+        assertTrue(vm.uiState.value.canStartCredentialBatch)
+        vm.addOrUpdateAccount(makeAccount("empty", bearer = null))
+        vm.verifyAllAccounts()
+        assertEquals("没有可验证的账号凭据", vm.uiState.value.toastMessage)
+        assertTrue(vm.uiState.value.canStartCredentialBatch)
+        assertTrue(engine.requestHistory.isEmpty())
     }
 
     @Test

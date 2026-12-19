@@ -99,6 +99,110 @@ final class CredentialRenewalTests: XCTestCase {
     }
 
     @MainActor
+    func testVerifyAllIncludesDisabledAndUnselectedAccountsAndSeparatesFailures() async throws {
+        let requests = LockedBox<[String]>([])
+        let session = MockNetworkSupport.makeSession { request in
+            XCTAssertEqual(request.url?.path, "/api/v3/user/basic-info")
+            let auth = MockNetworkSupport.headerValue("Authorization", in: request) ?? ""
+            requests.withLock { $0.append(auth) }
+            switch auth {
+            case "Bearer fresh":
+                return .json(
+                    200, #"{"code":0,"data":{"id":"user-1","name":"服务端姓名"}}"#,
+                    headers: ["set-auth": "Bearer rotated"]
+                )
+            case "Bearer disabled":
+                return .json(401, #"{"code":40100,"msg":"登录态已失效"}"#)
+            default:
+                return .json(503, #"{"code":503,"msg":"服务暂不可用"}"#)
+            }
+        }
+        let vault = InMemoryAccountVault(initial: [
+            Account(id: "fresh", label: "主账号", bearer: "fresh", lastOkAt: RainCheckTime.nowMillis()),
+            Account(id: "disabled", label: "已停用", bearer: "disabled", enabled: false),
+            Account(id: "offline", label: "离线", bearer: "offline", lastOkAt: 123),
+            Account(id: "empty", label: "无凭据")
+        ])
+        let store = AppStore(vault: vault, session: session)
+        store.setAutoRenewalEnabled(false)
+        store.selectedAccountIds.remove("fresh")
+        let selected = store.selectedAccountIds
+        await store.verifyAllAccounts()
+
+        XCTAssertEqual(requests.get().sorted(), ["Bearer disabled", "Bearer fresh", "Bearer offline"])
+        XCTAssertTrue(store.canStartCredentialBatch)
+        XCTAssertFalse(store.isVerifyingAllAccounts)
+        XCTAssertTrue(store.verifyingAccountIds.isEmpty)
+        XCTAssertEqual(store.selectedAccountIds, selected)
+        XCTAssertNil(store.lastAutoRenewalAt)
+        XCTAssertFalse(store.autoRenewalEnabled)
+        XCTAssertEqual(store.toastMessage, "验证完成，有效 1 · 失效 1 · 网络异常 1 · 无凭据 1")
+        XCTAssertEqual(store.verificationResults["offline"], .networkError)
+        let saved = vault.load()
+        let fresh = try XCTUnwrap(saved.first { $0.id == "fresh" })
+        XCTAssertEqual(fresh.label, "主账号")
+        XCTAssertEqual(fresh.bearer, "rotated")
+        XCTAssertEqual(fresh.userId, "user-1")
+        let disabled = try XCTUnwrap(saved.first { $0.id == "disabled" })
+        XCTAssertFalse(disabled.enabled)
+        XCTAssertTrue(disabled.isAuthInvalidated)
+        let offline = try XCTUnwrap(saved.first { $0.id == "offline" })
+        XCTAssertFalse(offline.isAuthInvalidated)
+        XCTAssertEqual(offline.lastOkAt, 123)
+        XCTAssertEqual(offline.bearer, "offline")
+        XCTAssertTrue(store.history.isEmpty)
+    }
+
+    @MainActor
+    func testVerifyAllCanRecoverADisabledAccountWithoutEnablingIt() async throws {
+        let attempts = LockedBox(0)
+        let session = MockNetworkSupport.makeSession { _ in
+            let attempt = attempts.withLock { count in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                return .json(503, #"{"code":503,"msg":"服务暂不可用"}"#)
+            }
+            return .json(200, #"{"code":0,"data":{"id":"user-2"}}"#)
+        }
+        let disabled = Account(
+            id: "disabled", label: "已停用", sessionId: "saved-session",
+            enabled: false, lastRenewalError: "上次登录失效"
+        )
+        let vault = InMemoryAccountVault(initial: [disabled])
+        let store = AppStore(vault: vault, session: session)
+        await store.verifyAllAccounts()
+        XCTAssertEqual(vault.load(), [disabled])
+        XCTAssertEqual(store.verificationResults["disabled"], .networkError)
+
+        await store.verifyAllAccounts()
+        XCTAssertEqual(attempts.get(), 2)
+        XCTAssertEqual(store.toastMessage, "验证完成，有效 1")
+        XCTAssertEqual(store.verificationResults["disabled"], .renewed)
+        XCTAssertTrue(store.selectedAccountIds.isEmpty)
+        let saved = try XCTUnwrap(vault.load().first)
+        XCTAssertFalse(saved.enabled)
+        XCTAssertFalse(saved.isAuthInvalidated)
+        XCTAssertNotNil(saved.lastOkAt)
+    }
+
+    @MainActor
+    func testVerifyAllWithoutCredentialsMakesNoRequests() async throws {
+        let session = MockNetworkSupport.makeSession { _ in
+            XCTFail("无凭据时不应发起网络请求")
+            return .json(500, "{}")
+        }
+        let store = AppStore(vault: InMemoryAccountVault(), session: session)
+        await store.verifyAllAccounts()
+        XCTAssertTrue(store.canStartCredentialBatch)
+        try store.addOrUpdateAccount(Account(id: "empty", label: "无凭据"))
+        await store.verifyAllAccounts()
+        XCTAssertEqual(store.toastMessage, "没有可验证的账号凭据")
+        XCTAssertTrue(store.canStartCredentialBatch)
+    }
+
+    @MainActor
     func testAppStoreAutoRenewalUpdatesVaultMarksExpiredAndPersistsSettings() async {
         let hitCount = LockedBox(0)
         let session = MockNetworkSupport.makeSession { request in
