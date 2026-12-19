@@ -41,6 +41,12 @@ struct AccountsView: View {
                     ToolbarItem(placement: .navigationBarTrailing) {
                         verifyAllButton
                     }
+                    #if compiler(>=6.2)
+                    if #available(iOS 26.0, *) {
+                        // Give verification and account creation separate Liquid Glass backgrounds.
+                        ToolbarSpacer(.fixed, placement: .navigationBarTrailing)
+                    }
+                    #endif
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {

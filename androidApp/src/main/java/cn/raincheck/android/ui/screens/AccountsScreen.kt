@@ -131,20 +131,25 @@ fun AccountsScreen(
                 maxLines = 1,
             )
 
-            Spacer(Modifier.weight(1f))
-            if (state.accounts.isNotEmpty()) {
-                LiquidCapsulePill(
-                    text = if (state.isVerifyingAllAccounts) {
-                        "验证中 ${state.verificationTotal - state.verifyingAccountIds.size}/${state.verificationTotal}"
-                    } else "验证全部凭据",
-                    icon = Icons.Rounded.VerifiedUser,
-                    foregroundColor = colors.accent,
-                    fillColor = colors.accentFill,
-                    borderColor = colors.accentBorder,
-                    enabled = state.canStartCredentialBatch && !state.isCheckingIn && state.accounts.any { it.hasCredential },
-                    onClick = vm::verifyAllAccounts,
-                )
-                Spacer(Modifier.width(10.dp))
+            // 先为加号保留完整的点击区域，验证进度变长时只收紧中间的按钮。
+            Box(
+                modifier = Modifier.weight(1f).padding(start = 8.dp, end = 16.dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                if (state.accounts.isNotEmpty()) {
+                    LiquidCapsulePill(
+                        text = if (state.isVerifyingAllAccounts) {
+                            "验证中 ${state.verificationTotal - state.verifyingAccountIds.size}/${state.verificationTotal}"
+                        } else "验证全部凭据",
+                        icon = Icons.Rounded.VerifiedUser,
+                        foregroundColor = colors.accent,
+                        fillColor = colors.accentFill,
+                        borderColor = colors.accentBorder,
+                        minHeight = 40.dp,
+                        enabled = state.canStartCredentialBatch && !state.isCheckingIn && state.accounts.any { it.hasCredential },
+                        onClick = vm::verifyAllAccounts,
+                    )
+                }
             }
 
             Box {
