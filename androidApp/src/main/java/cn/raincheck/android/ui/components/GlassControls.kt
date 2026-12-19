@@ -33,7 +33,6 @@ import cn.raincheck.android.ui.theme.LiquidTheme
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
-import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.highlight.HighlightStyle
 import com.kyant.backdrop.shadow.InnerShadow
@@ -140,12 +139,10 @@ internal fun Modifier.glassControl(
             shape = { CircleShape },
             effects = {
                 if (!selection) blur(if (dock) 8.dp.toPx() else 2.dp.toPx())
-                if (Build.VERSION.SDK_INT >= 33) {
-                    when {
-                        selection -> lens(5.dp.toPx() * progress(), .85.dp.toPx() * progress())
-                        dock -> lens(16.dp.toPx(), 14.dp.toPx())
-                        else -> lens(12.dp.toPx(), (24f + 4f * progress()).dp.toPx())
-                    }
+                when {
+                    selection -> lensIfSupported(5.dp.toPx() * progress(), .85.dp.toPx() * progress())
+                    dock -> lensIfSupported(16.dp.toPx(), 14.dp.toPx())
+                    else -> lensIfSupported(12.dp.toPx(), (24f + 4f * progress()).dp.toPx())
                 }
             },
             layerBlock = if (selection) null else transform,

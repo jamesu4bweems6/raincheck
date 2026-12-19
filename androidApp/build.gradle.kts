@@ -5,9 +5,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Package only the shared notices, never the rest of the repository.
+val noticesDir = layout.buildDirectory.dir("generated/noticeAssets")
+val noticeAssets by tasks.registering(Sync::class) {
+    from(rootProject.files("DISCLAIMER.md", "LICENSE"))
+    into(noticesDir)
+}
+tasks.named("preBuild") { dependsOn(noticeAssets) }
+
 android {
     namespace = "cn.raincheck.android"
     compileSdk = 36
+    sourceSets.getByName("main").assets.srcDir(noticesDir)
 
     defaultConfig {
         applicationId = "cn.raincheck.android"
@@ -47,6 +56,7 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
     }
 }
 
@@ -92,6 +102,9 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
 
     // JVM Unit Tests
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.16.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("io.ktor:ktor-client-mock:3.0.3")

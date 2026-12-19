@@ -26,13 +26,17 @@ import kotlinx.coroutines.launch
 class AndroidCredentialRenewalScheduler(context: Context) : AutoRenewalScheduling {
     private val appContext = context.applicationContext
 
+    fun cancel() {
+        appContext.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID)
+    }
+
     override fun syncSchedule(settings: AutoRenewalSettings) {
-        val scheduler = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
         if (!settings.enabled) {
-            scheduler.cancel(JOB_ID)
+            cancel()
             Log.i(TAG, "已关闭并取消后台凭据自动续期任务")
             return
         }
+        val scheduler = appContext.getSystemService(JobScheduler::class.java) ?: return
 
         // JobInfo 最小周期为 15 分钟；为避免错过窗口，后台巡检周期取保活间隔的一半并限幅在 [30m, 12h]
         val minPeriod = JobInfo.getMinPeriodMillis().coerceAtLeast(30L * 60L * 1_000L)
@@ -43,7 +47,10 @@ class AndroidCredentialRenewalScheduler(context: Context) : AutoRenewalSchedulin
             ComponentName(appContext, CredentialRenewalJobService::class.java),
         )
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-            .setRequiresBatteryNotLow(true)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setRequiresBatteryNotLow(true)
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             val flexMs = (periodMs / 4L).coerceAtLeast(JobInfo.getMinFlexMillis())
@@ -72,6 +79,7 @@ class CredentialRenewalJobService : JobService() {
 
     override fun onStartJob(params: JobParameters?): Boolean {
         val app = RainCheckApp.getOrNull() ?: return false
+        if (!app.hasAcceptedDisclaimer) return false
         val settings = app.autoRenewalSettingsStore.load()
         if (!settings.enabled) {
             return false

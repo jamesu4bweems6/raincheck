@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import cn.raincheck.android.ui.theme.LiquidTheme
 import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.BackdropEffectScope
 import com.kyant.backdrop.backdrops.rememberCanvasBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
@@ -27,6 +28,19 @@ import com.kyant.backdrop.shadow.Shadow
 // Never sample a layer that contains the glass itself. Sheets live in a separate window
 // and receive their own background, independent of the activity's screen coordinates.
 internal val LocalGlassSource = staticCompositionLocalOf<Backdrop?> { null }
+
+// Some renderers reject the lens shader even on API 33+. Keep the blur and
+// allow entry into the app without retrying a failed shader on every frame.
+private var lensSupported = true
+
+internal fun BackdropEffectScope.lensIfSupported(height: Float, amount: Float, depthEffect: Boolean = false) {
+    if (Build.VERSION.SDK_INT < 33 || !lensSupported) return
+    try {
+        lens(height, amount, depthEffect = depthEffect)
+    } catch (_: IllegalArgumentException) {
+        lensSupported = false
+    }
+}
 
 @Composable
 fun LiquidCanvas(
@@ -68,7 +82,7 @@ internal fun Modifier.liquidSurface(
             // Only floating controls sample moving content. A flat canvas needs no blur pass.
             if (floating) {
                 blur(12.dp.toPx())
-                if (Build.VERSION.SDK_INT >= 33) lens(12.dp.toPx(), 20.dp.toPx(), depthEffect = true)
+                lensIfSupported(12.dp.toPx(), 20.dp.toPx(), depthEffect = true)
             }
         },
         // Keep the specular rim behind labels on moving overlays. Additive highlights

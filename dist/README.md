@@ -1,5 +1,7 @@
 # 交付产物
 
+> 安装或运行前请阅读[免责声明](../DISCLAIMER.md)。仅做测试时，请使用演练模式或本地模拟服务，避免向真实课堂提交签到请求。
+
 | 文件 / 目录 | 说明 |
 |---|---|
 | `RainCheck-1.0.0-unsigned.apk` | Android 客户端（Jetpack Compose Material 3 + CameraX/ZXing Core + Android Keystore AES-GCM），**真未签名**（同时不含 V1 `META-INF/*.RSA/.DSA/.EC/.SF` 与 V2/V3 `APK Sig Block 42`，且内嵌 `assets/protocol_profile.json` 与仓库 SHA-256 一致），包名 `cn.raincheck.android`，minSdk 24 / targetSdk 34 |

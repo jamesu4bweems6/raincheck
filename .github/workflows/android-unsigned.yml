@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - 'LICENSE'
+      - 'work/raincheck/LICENSE'
+      - 'DISCLAIMER.md'
+      - 'work/raincheck/DISCLAIMER.md'
       - 'core/**'
       - 'cli/**'
       - 'androidApp/**'
@@ -26,6 +30,10 @@ on:
       - 'work/raincheck/.github/workflows/android-unsigned.yml'
   pull_request:
     paths:
+      - 'LICENSE'
+      - 'work/raincheck/LICENSE'
+      - 'DISCLAIMER.md'
+      - 'work/raincheck/DISCLAIMER.md'
       - 'core/**'
       - 'cli/**'
       - 'androidApp/**'
@@ -130,6 +138,9 @@ jobs:
           test -f "$APK"
           python3 tools/check_artifacts.py apk-unsigned "$APK"
           python3 tools/check_artifacts.py profile-sync --root . --apk "$APK"
+          unzip -p "$APK" assets/DISCLAIMER.md | cmp - DISCLAIMER.md
+          unzip -p "$APK" assets/LICENSE | cmp - LICENSE
+          echo "[下载本次构建的完整源码（ZIP）]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.zip)" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p dist
           cp "$APK" dist/RainCheck-1.0.0-unsigned.apk
 

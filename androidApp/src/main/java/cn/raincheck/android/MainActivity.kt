@@ -59,6 +59,7 @@ import cn.raincheck.android.ui.components.LiquidTabItem
 import cn.raincheck.android.ui.components.LiquidToastPill
 import cn.raincheck.android.ui.components.LocalGlassSource
 import cn.raincheck.android.ui.screens.AccountsScreen
+import cn.raincheck.android.ui.screens.DisclaimerGate
 import cn.raincheck.android.ui.screens.QrScannerScreen
 import cn.raincheck.android.ui.screens.ResultsScreen
 import cn.raincheck.android.ui.screens.SignScreen
@@ -75,8 +76,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val app = application as RainCheckApp
         setContent {
             val darkTheme = isSystemInDarkTheme()
+            if (!app.hasAcceptedDisclaimer) {
+                RainCheckTheme(darkTheme = darkTheme) {
+                    DisclaimerGate(lines = app.disclaimerLines, onAccept = app::acceptDisclaimer)
+                }
+                return@setContent
+            }
+
             val vm: RainCheckViewModel = viewModel(factory = RainCheckViewModel.Factory)
             val state by vm.uiState.collectAsStateWithLifecycle()
 

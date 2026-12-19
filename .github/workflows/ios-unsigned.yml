@@ -10,6 +10,10 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - 'LICENSE'
+      - 'work/raincheck/LICENSE'
+      - 'DISCLAIMER.md'
+      - 'work/raincheck/DISCLAIMER.md'
       - 'iosApp/**'
       - 'protocol/**'
       - 'tools/check_artifacts.py'
@@ -20,6 +24,10 @@ on:
       - 'work/raincheck/.github/workflows/ios-unsigned.yml'
   pull_request:
     paths:
+      - 'LICENSE'
+      - 'work/raincheck/LICENSE'
+      - 'DISCLAIMER.md'
+      - 'work/raincheck/DISCLAIMER.md'
       - 'iosApp/**'
       - 'protocol/**'
       - 'tools/check_artifacts.py'
@@ -139,6 +147,9 @@ jobs:
           test ! -e "$APP_PATH/_CodeSignature"
           test ! -e "$APP_PATH/embedded.mobileprovision"
           cmp -s ../protocol/profile.json "$APP_PATH/protocol_profile.json"
+          cmp -s ../DISCLAIMER.md "$APP_PATH/DISCLAIMER.md"
+          cmp -s ../LICENSE "$APP_PATH/LICENSE"
+          echo "[下载本次构建的完整源码（ZIP）]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.zip)" >> "$GITHUB_STEP_SUMMARY"
 
           rm -rf Payload RainCheck-unsigned.ipa
           mkdir -p Payload

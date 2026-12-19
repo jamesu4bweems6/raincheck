@@ -19,6 +19,7 @@ kotlin {
 
 application {
     mainClass.set("cn.raincheck.cli.MainKt")
+    applicationDistribution.from(rootProject.files("LICENSE", "DISCLAIMER.md"))
 }
 
 // 协议描述文件由 protocol/profile.json 单一来源同步，避免三端配置漂移

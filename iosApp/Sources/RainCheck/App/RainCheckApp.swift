@@ -4,45 +4,67 @@ import BackgroundTasks
 #endif
 
 @main
+@MainActor
 struct RainCheckApp: App {
     static let backgroundRefreshTaskId = "cn.raincheck.ios.credential-refresh"
 
-    @StateObject private var store = AppStore()
+    @StateObject private var consent: DisclaimerConsent
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let consent = DisclaimerConsent()
+        _consent = StateObject(wrappedValue: consent)
+        // 在启动时注册一次，即使旧版本留下的刷新请求在同意前唤醒应用也能安全结束。
+        Self.registerBackgroundRefreshIfSupported(consent: consent)
+        #if canImport(BackgroundTasks)
+        if consent.store == nil {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.backgroundRefreshTaskId)
+        }
+        #endif
+    }
 
     var body: some Scene {
         WindowGroup {
-            RootTabView(store: store)
-                .tint(LiquidPalette.accent)
-                .task {
-                    registerBackgroundRefreshIfSupported()
-                    await store.performAutoRenewalIfNeeded()
-                }
+            if let store = consent.store {
+                RootTabView(store: store)
+                    .tint(LiquidPalette.accent)
+                    .task { await store.performAutoRenewalIfNeeded() }
+            } else {
+                DisclaimerGate(lines: consent.lines, onAccept: consent.accept)
+                    .tint(LiquidPalette.accent)
+            }
         }
         .onChange(of: scenePhase) { newPhase in
+            guard let store = consent.store else { return }
             switch newPhase {
             case .active:
                 store.triggerAutoRenewalIfNeeded()
             case .background:
-                scheduleBackgroundRefreshIfNeeded()
+                Self.scheduleBackgroundRefresh(
+                    enabled: store.autoRenewalEnabled,
+                    intervalHours: store.autoRenewalIntervalHours
+                )
             default:
                 break
             }
         }
     }
 
-    private func registerBackgroundRefreshIfSupported() {
+    private static func registerBackgroundRefreshIfSupported(consent: DisclaimerConsent) {
         #if canImport(BackgroundTasks)
-        let currentStore = store
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.backgroundRefreshTaskId,
-            using: nil
+            using: .main
         ) { task in
             guard let refreshTask = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)
                 return
             }
             let worker = Task { @MainActor in
+                guard let currentStore = consent.store else {
+                    refreshTask.setTaskCompleted(success: false)
+                    return
+                }
                 await currentStore.performAutoRenewalIfNeeded()
                 Self.scheduleBackgroundRefresh(
                     enabled: currentStore.autoRenewalEnabled,
@@ -55,13 +77,6 @@ struct RainCheckApp: App {
             }
         }
         #endif
-    }
-
-    private func scheduleBackgroundRefreshIfNeeded() {
-        Self.scheduleBackgroundRefresh(
-            enabled: store.autoRenewalEnabled,
-            intervalHours: store.autoRenewalIntervalHours
-        )
     }
 
     private static func scheduleBackgroundRefresh(enabled: Bool, intervalHours: Int) {

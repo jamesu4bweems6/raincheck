@@ -41,6 +41,10 @@ targets:
       - path: Resources/Assets.xcassets
       - path: Resources/protocol_profile.json
         buildPhase: resources
+      - path: ../DISCLAIMER.md
+        buildPhase: resources
+      - path: ../LICENSE
+        buildPhase: resources
 
     info:
       path: Resources/Info.plist

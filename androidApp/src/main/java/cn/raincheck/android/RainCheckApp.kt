@@ -5,6 +5,7 @@ import android.util.Log
 import cn.raincheck.android.data.AccountStoring
 import cn.raincheck.android.data.AutoRenewalScheduling
 import cn.raincheck.android.data.AutoRenewalSettingsStoring
+import cn.raincheck.android.data.DisclaimerConsent
 import cn.raincheck.android.data.EncryptedAccountStore
 import cn.raincheck.android.data.FallbackProfile
 import cn.raincheck.android.data.FileCheckInHistoryStore
@@ -23,6 +24,10 @@ import cn.raincheck.core.SignInEngine
  * 配合 `ViewModel` + `viewModelScope` 保证签到协程稳定执行完并实时回填会话。
  */
 class RainCheckApp : Application() {
+
+    private lateinit var consent: DisclaimerConsent
+    internal val hasAcceptedDisclaimer get() = consent.accepted
+    internal val disclaimerLines get() = consent.lines
 
     lateinit var profile: ProtocolProfile
         private set
@@ -46,6 +51,22 @@ class RainCheckApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instanceRef = this
+        consent = DisclaimerConsent.load(this)
+        if (hasAcceptedDisclaimer) {
+            startServices()
+        } else {
+            // 升级前可能已安排后台任务。取消任务但保留用户原来的续期偏好。
+            AndroidCredentialRenewalScheduler(this).cancel()
+        }
+    }
+
+    internal fun acceptDisclaimer() {
+        if (hasAcceptedDisclaimer) return
+        consent.accept()
+        if (hasAcceptedDisclaimer) startServices()
+    }
+
+    private fun startServices() {
         accountStore = EncryptedAccountStore(this)
         historyStore = FileCheckInHistoryStore(this)
         autoRenewalSettingsStore = SharedPreferencesAutoRenewalSettingsStore(this)
